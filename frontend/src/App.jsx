@@ -1,0 +1,163 @@
+import { useEffect, useState } from 'react'
+import * as api from './api/client'
+import { isLive } from './api/client'
+import { evaluate, defaultProfile, SEED_LOG } from './profit'
+import { DriverHome, Earnings, WhatIf, Profile } from './components/Driver'
+import DriverApp, { SignIn } from './components/DriverApp'
+import Landing from './components/Landing'
+const route = () => location.hash === '#centre' ? 'centre' : location.hash === '#driver' ? 'driver' : 'landing'
+import { AllocationPage, Simulation, ModelPerf } from './components/ControlCentre'
+import CommandCentre from './components/CommandCentre'
+import { makeTC } from './i18nCC'
+import { zoneStats, fmt } from './logic'
+import MapView from './components/MapView'
+import { Charts, Events, Drivers, Moves, DriverOffers } from './components/Panels'
+const GROUPS = { gMain: ['Command Centre', 'Demand Forecast', 'Driver Allocation', 'Simulation', 'Model Performance'], gMore: ['Events', 'Drivers'] }
+
+const SUB = {
+  Overview: 'Demand, drivers and recommended moves for the next 30 minutes.', 'Demand Forecast': 'Predicted demand by zone and across the day.',
+  'Zone Map': 'Shortage, surplus and recommended driver movements by zone.', 'Driver Allocation': 'Which driver goes where, and why.',
+  Simulation: 'What the zones look like before and after the recommended moves.', 'Model Performance': 'How close the forecast is to actual demand.',
+  Allocation: 'Driver-to-zone moves from the greedy allocation, with the reasons and a before-and-after view.',
+  'My drive': 'Stay or move: the option that earns you the most after costs.', Earnings: 'Your income, costs and progress towards today’s target.',
+  'What-if': 'See how far you would need to travel for a move to pay off.', Profile: 'Your vehicle, costs and preferences shape every recommendation.',
+  Dashboard: 'Predicted demand, driver supply and suggested moves across Bengaluru.', 'Live map': 'Six zones, event venues, drivers and hotspots.',
+  Demand: 'Forecast demand by zone and over the day.', Events: 'Upcoming events that will change demand.',
+  Drivers: 'Who is online and where they are.', Repositioning: 'City-wide moves that balance supply and demand.' }
+export default function App() {
+  const [page, setPage] = useState('Command Centre')
+  const [sim, setSim] = useState({ hour: 18, scenario: 'event', interval: 60 })
+  const [base, setBase] = useState(null)
+  const [data, setData] = useState(null)
+  const [approved, setApproved] = useState({})
+  const [declined, setDeclined] = useState([])
+  const [driverId, setDriverId] = useState(null)
+  const [session, setSession] = useState(() => { try { return sessionStorage.getItem('rw_driver') } catch { return null } })
+  const [serverResp, setServerResp] = useState({})
+  const [completed, setCompleted] = useState([])
+  const [selMove, setSelMove] = useState(null)
+  const [ui, setUi] = useState(route)
+  const [lang, setLang] = useState(() => { try { return localStorage.getItem('rw_lang') || 'en' } catch { return 'en' } })
+  const chooseLang = l => { setLang(l); try { localStorage.setItem('rw_lang', l) } catch {} }
+  useEffect(() => { const f = () => setUi(route()); addEventListener('hashchange', f); return () => removeEventListener('hashchange', f) }, [])
+  const [rejected, setRejected] = useState([])
+  const [tick, setTick] = useState(0)
+  const [log, setLog] = useState(SEED_LOG)
+  const [profiles, setProfiles] = useState(() => { try { return JSON.parse(localStorage.getItem('rw_profiles')) || {} } catch { return {} } })
+  const [selected, setSelected] = useState(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    Promise.all([api.getZones(), api.getEvents(), api.getDrivers(), api.getDashboard()])
+      .then(([zones, events, drivers, info]) => setBase({ zones, events, drivers, info }))
+      .catch(e => setError(e.message))
+  }, [])
+  useEffect(() => {
+    let stale = false
+    if (isLive && tick) api.getDrivers().then(d => { if (!stale) setBase(b => ({ ...b, drivers: d })) }).catch(() => {})
+    Promise.all([api.predict({ ...sim, scenario: 'normal' }), api.predict({ ...sim, scenario: 'event' }), api.reposition(sim), api.getResponses()])
+      .then(([normal, event, moves, resp]) => { if (!stale) { setData({ normal, event, moves, sim, at: new Date() }); setServerResp(resp); setError('') } })
+      .catch(e => { if (!stale) setError(e.message) })
+    return () => { stale = true }
+  }, [sim, tick])
+
+  useEffect(() => { // live mode: accepted/declined replies come from the server
+    if (!isLive || !data) return
+    const a = {}, d = [], k = []
+    data.moves.forEach(m => { const r = serverResp[m.driverId]; if (r?.to !== m.to) return; if (r.status === 'declined') d.push(m.driverId); else { a[m.driverId] = m.to; if (r.status === 'completed') k.push(m.driverId) } })
+    setApproved(a); setDeclined(d); setCompleted(k)
+  }, [serverResp, data])
+  useEffect(() => { if (!isLive) return; const t = setInterval(() => setTick(n => n + 1), 15000); return () => clearInterval(t) }, [])
+  const change = patch => { setSim(s => ({ ...s, ...patch })); setApproved({}); setDeclined([]); setRejected([]); setCompleted([]); setSelMove(null) }
+  if (ui === 'landing') return <Landing />
+  if (!base || !data) return <p className="loading">{error ? `Could not load data: ${error}. Check that the backend is running.` : 'Loading RideWise…'}</p>
+
+  const drivers = base.drivers.map(d => { const z = base.zones.find(z => z.id === approved[d.id]); return z ? { ...d, zone: z.id, lat: z.lat, lng: z.lng, status: 'repositioning' } : d })
+  // approved drivers count towards their destination
+  const stats = zoneStats(base.zones, drivers.map(d => d.status === 'repositioning' ? { ...d, status: 'available' } : d), data[data.sim.scenario].demand)
+  const moves = data.moves.filter(m => !approved[m.driverId] && !declined.includes(m.driverId))
+  const zoneName = id => base.zones.find(z => z.id === id)?.name ?? id
+  const send = (list, status) => Promise.all(list.map(m => api.postResponse(m.driverId, { status, to: m.to })))
+    .then(() => api.getResponses()).then(setServerResp).catch(e => setError(e.message))
+  const approve = list => isLive ? send(list, 'accepted') : setApproved(a => ({ ...a, ...Object.fromEntries(list.map(m => [m.driverId, m.to])) }))
+  const names = s => stats.filter(z => z.status === s).map(z => z.name.split(' (')[0]).join(', ') || 'None'
+  const metrics = [
+    ['Predicted requests per hour', stats.reduce((s, z) => s + z.demand, 0)],
+    ['Available drivers', drivers.filter(d => d.status === 'available').length],
+    ['Shortage zones', names('shortage'), 'shortage'],
+    ['Surplus zones', names('surplus'), 'surplus'],
+  ]
+  const driverIds = drivers.filter(d => d.status === 'available' || d.status === 'repositioning').map(d => d.id)
+  const meId = driverId || session || data.moves.find(m => driverIds.includes(m.driverId))?.driverId || driverIds[0], me = drivers.find(d => d.id === meId)
+  const sd = data.sim, p = { ...defaultProfile(meId || ''), ...(base.drivers.find(d => d.id === meId)?.profile ?? {}), ...profiles[meId] }
+  const r = !me ? null : evaluate({ driver: me, profile: p, stats, trend: data[sd.scenario].trend, hour: sd.hour,
+    exclude: rejected.filter(x => x.startsWith(meId + ':')).map(x => x.split(':')[1]) })
+  const note = (o, action, outcome) => setLog(l => [{ when: `Today ${fmt(sd.hour)}`, action: `${action} ${o.name}`, predicted: Math.round(o.gain), outcome }, ...l])
+  const c = { me, p, r, stats, drivers, events: base.events, zoneName, sim: sd, trend: data[sd.scenario].trend, driverIds, setDriverId, log, selected,
+    onSelect: id => setSelected(s => s === id ? null : id),
+    banner: approved[meId] ? `You accepted a move to ${zoneName(approved[meId])}. Your location is now there.` : '',
+    onAccept: o => { approve([{ driverId: meId, to: o.id }]); note(o, 'Move to', 'Accepted, in progress') },
+    onReject: o => { setRejected(x => [...x, `${meId}:${o.id}`]); note(o, 'Rejected move to', 'Stayed') },
+    save: patch => setProfiles(ps => { const n = { ...ps, [meId]: { ...ps[meId], ...patch } }; try { localStorage.setItem('rw_profiles', JSON.stringify(n)) } catch {} return n }) }
+  const map = <MapView stats={stats} drivers={drivers} events={base.events} selected={selected}
+    onSelect={id => setSelected(s => s === id ? null : id)} />
+  const recs = <Moves moves={moves} zoneName={zoneName} onApprove={approve} />
+
+  const demandNow = data[sd.scenario].demand, moveTo = Object.fromEntries(data.moves.map(m => [m.driverId, m.to]))
+  const afterDrivers = base.drivers.map(d => { const z = base.zones.find(z => z.id === moveTo[d.id]); return z ? { ...d, zone: z.id, lat: z.lat, lng: z.lng } : d })
+  const before = zoneStats(base.zones, base.drivers, demandNow), after = zoneStats(base.zones, afterDrivers, demandNow)
+  const respond = id => completed.includes(id) ? 'completed' : approved[id] ? 'accepted' : declined.includes(id) ? 'declined' : 'pending'
+  const mv = data.moves.find(m => m.driverId === meId)
+  const tc = makeTC(lang), ccLang = lang === 'kn' ? 'kn' : 'en'
+  const cc = { tc, lang: ccLang, scenario: sd.scenario, pending: data.sim !== sim, error, traffic: data[sd.scenario].traffic, events: base.events, fleet: drivers, onRefresh: () => setTick(n => n + 1),
+    onAccept: m => approve([m]), onReject: m => isLive ? send([m], 'declined') : setDeclined(d => [...d, m.driverId]), before, after, moves: data.moves, status: respond, zoneName, drivers: base.drivers, afterDrivers, sim: sd, at: data.at, live: isLive,
+    selZone: selected, setSelZone: id => setSelected(s => s === id ? null : id), selMove, setSelMove: id => setSelMove(s => s === id ? null : id) }
+  const signIn = (id, pin) => api.login(id, pin).then(r => { try { sessionStorage.setItem('rw_driver', r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId) })
+  if (ui === 'driver' && !(session && base.drivers.some(d => d.id === session))) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} onSignIn={signIn} />
+  if (ui === 'driver') return <DriverApp lang={lang} setLang={chooseLang} c={{ me, orig: base.drivers.find(d => d.id === meId), mv, status: mv ? respond(meId) : 'none',
+    stats: before, trend: data[sd.scenario].trend, sim: sd, driverIds, moveIds: data.moves.map(m => m.driverId), setDriverId, zones: base.zones, live: isLive,
+    onAccept: () => approve([{ driverId: meId, to: mv.to }]), onDecline: () => isLive ? send([{ driverId: meId, to: mv.to }], 'declined') : setDeclined(d => [...d, meId]),
+    onLogout: () => { try { sessionStorage.removeItem('rw_driver') } catch {} setSession(null); setDriverId(null) },
+    onArrive: () => isLive ? send([{ driverId: meId, to: mv.to }], 'completed') : setCompleted(c => [...c, meId]),
+    onUndo: () => isLive ? send([{ driverId: meId, to: mv?.to }], 'pending') : (setApproved(a => { const n = { ...a }; delete n[meId]; return n }), setDeclined(d => d.filter(x => x !== meId)), setCompleted(c => c.filter(x => x !== meId))) }} />
+  return <div className="app">
+    <nav><h1 className="brand"><i className="logo">R</i>RideWise</h1>{Object.entries(GROUPS).map(([g, ps]) => <div key={g} className="group"><span>{tc(g)}</span>{ps.map(q => <button key={q} className={q === page ? 'on' : ''} onClick={() => setPage(q)}>{tc('p:' + q)}</button>)}</div>)}
+      <a className="switch" href="#driver">{tc('openDriver')}</a><a className="switch" href="#">{tc('allInterfaces')}</a><small>{tc('support')} {base.info.model}</small></nav>
+    <main>
+      <div className="page-head"><h1>{page === 'Command Centre' ? tc('tCommand') : tc('p:' + page)}</h1>{(page === 'Command Centre' || ccLang === 'en') && <p>{page === 'Command Centre' ? tc('subCommand') : SUB[page]}</p>}</div>
+      <header className="panel toolbar controls"><span className={`badge ${isLive ? 'high' : 'medium'}`}>{isLive ? tc('liveApi') : tc('simulated')}</span>
+        <div className="seg">{[['normal', tc('scNormal')], ['event', tc('scEvent')]].map(([k, l]) =>
+          <button key={k} className={sim.scenario === k ? 'on' : ''} onClick={() => change({ scenario: k })}>{l}</button>)}</div>
+        <label className="slider">{tc('time')} <b>{fmt(sim.hour)} to {fmt(sim.hour + 0.5)}</b>
+          <input type="range" min="0" max={24 - sim.interval / 60} step={sim.interval / 60} value={sim.hour}
+            onChange={e => change({ hour: +e.target.value })} /></label>
+        <label>{tc('interval')} <select value={sim.interval} onChange={e => {
+          const interval = +e.target.value, step = interval / 60
+          change({ interval, hour: Math.floor(sim.hour / step) * step })
+        }}>{[15, 30, 60].map(v => <option key={v} value={v}>{tc('intervalOpt', { n: v })}</option>)}</select></label>
+        {selected && <button onClick={() => setSelected(null)}>{tc('clearZone', { z: zoneName(selected) })}</button>}
+        <span className="grow" /><select aria-label={tc('language')} value={ccLang} onChange={e => chooseLang(e.target.value)}><option value="en">English</option><option value="kn">ಕನ್ನಡ</option></select>
+      </header>
+      {error && <p className="notice bad">{tc('errLoad', { e: error })} <button onClick={() => setTick(n => n + 1)}>{tc('retry')}</button></p>}
+      {page === 'Command Centre' && <CommandCentre cc={cc} />}
+      {page === 'Driver Allocation' && <AllocationPage cc={cc} />}
+      {page === 'Simulation' && <Simulation cc={cc} />}
+      {page === 'Model Performance' && <ModelPerf />}
+      {page === 'My drive' && me && <DriverHome c={c} />}
+      {page === 'Earnings' && me && <Earnings c={c} />}
+      {page === 'What-if' && me && <WhatIf c={c} />}
+      {page === 'Profile' && me && <Profile c={c} />}
+      {page === 'Dashboard' && <>
+        <div className="metrics">{metrics.map(([l, v, c]) => <div key={l} className={`panel ${c ?? ''}`}><span>{l}</span><strong>{v}</strong></div>)}</div>
+        {map}{recs}</>}
+      {page === 'Live map' && <div className="full">{map}</div>}
+      {page === 'Demand Forecast' && <Charts stats={stats} trends={{ normal: data.normal.trend, event: data.event.trend }} selected={selected} hour={data.sim.hour} />}
+      {page === 'Events' && <Events events={base.events} zoneName={zoneName} scenario={sim.scenario}
+        onJump={e => { change({ scenario: 'event', hour: Math.min(e.end, 23) }); setSelected(e.zone); setPage('Dashboard') }} />}
+      {page === 'Drivers' && <Drivers drivers={drivers} zoneName={zoneName} />}
+      {page === 'Repositioning' && recs}
+      {page === 'Driver offers' && <DriverOffers moves={moves} drivers={drivers} zoneName={zoneName} onApprove={approve}
+        onDecline={id => setDeclined(d => [...d, id])} />}
+    </main>
+  </div>
+}
