@@ -1,0 +1,623 @@
+"""FastAPI entrypoint for the RideWise backend.
+
+Contains route definitions and HTTP error translation only. All repositioning,
+priority scoring, distance calculations, and ML predictions live in
+`reposition.py` and `services/`.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Generator
+from datetime import datetime, timedelta, timezone
+
+from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+
+from database.config import get_database_settings
+from database.session import get_db
+from models.schemas import (
+    DashboardResponse,
+    DriverFrontendRecord,
+    DriverOfferResponsePayload,
+    EventRecord,
+    EventStatus,
+    ForgotPasswordResetRequest,
+    ForgotPasswordVerifyRequest,
+    LoginRequest,
+    LoginResponse,
+    PredictionRecord,
+    RepositionRecommendationDBBase,
+    RepositionRequest,
+    RepositionResponse,
+    SignupRequest,
+    ZoneDashboardSummary,
+    ZoneResponse,
+)
+from reposition import build_zone_states, generate_recommendations
+from services.data_service import DataNotFoundError, DataService, DataValidationError
+from services.db_service import (
+    DatabaseQueryError,
+    authenticate_and_store_driver_login,
+    fetch_driver_responses,
+    load_api_inputs_from_db,
+    register_user_credential,
+    reset_driver_password,
+    save_reposition_recommendations,
+    upsert_driver_response,
+    verify_driver_identity,
+)
+from services.distance import RoadGraph
+from services import ml_service
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+app = FastAPI(
+    title="RideWise API",
+    description=(
+        "Event-aware ride demand prediction and smart driver repositioning backend "
+        "for Bengaluru."
+    ),
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+data_service = DataService()
+app.state.db_settings = get_database_settings()
+
+DRIVER_STATUS_TO_FRONTEND: dict[str, str] = {
+    "Available": "available",
+    "Busy": "on trip",
+    "Offline": "offline",
+    "Repositioning": "repositioning",
+}
+
+FRONTEND_TO_DRIVER_STATUS: dict[str, str] = {
+    "available": "Available",
+    "on trip": "Busy",
+    "offline": "Offline",
+    "repositioning": "Repositioning",
+}
+
+
+def _hhmm_to_decimal_hour(hhmm: str) -> float:
+    parts = hhmm.strip().split(":")
+    h = int(parts[0])
+    m = int(parts[1]) if len(parts) > 1 else 0
+    return round(h + m / 60.0, 2)
+
+
+def get_optional_db() -> Generator[Session | None, None, None]:
+    """Yield a PostgreSQL Session when USE_DATABASE_BACKEND=true, else None."""
+    if not app.state.db_settings.use_database_backend:
+        yield None
+        return
+    yield from get_db()
+
+
+def _load_validated_data(db: Session | None = None):
+    if db is not None:
+        try:
+            zones, predictions, drivers, events = load_api_inputs_from_db(db)
+            road_graph = data_service.load_road_graph(zone_ids={z.zone_id for z in zones})
+            return zones, predictions, drivers, events, road_graph
+        except DatabaseQueryError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            ) from exc
+    try:
+        return data_service.load_all()
+    except DataNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+    except DataValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+
+
+def _validate_zone_filter(zone_id: str | None, valid_zone_ids: set[str]) -> None:
+    if zone_id is not None and zone_id not in valid_zone_ids:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Invalid zone_id '{zone_id}'. Valid zones: {sorted(valid_zone_ids)}",
+        )
+
+
+@app.get("/zones", response_model=list[ZoneResponse], tags=["Zones"])
+def get_zones(
+    zone_id: str | None = Query(default=None, description="Optional zone ID filter"),
+    db: Session | None = Depends(get_optional_db),
+) -> list[ZoneResponse]:
+    """Return Bengaluru zones with demand, supply, capacity, and status."""
+    zones, predictions, drivers, _, _ = _load_validated_data(db)
+    valid_zone_ids = {zone.zone_id for zone in zones}
+    _validate_zone_filter(zone_id, valid_zone_ids)
+
+    states = build_zone_states(zones=zones, predictions=predictions, drivers=drivers)
+    results = [
+        ZoneResponse(
+            id=state.zone_id,
+            zone_id=state.zone_id,
+            name=state.name,
+            lat=state.latitude,
+            lng=state.longitude,
+            latitude=state.latitude,
+            longitude=state.longitude,
+            predicted_demand=state.predicted_demand,
+            available_drivers=state.available_drivers,
+            required_drivers=state.required_drivers,
+            fleet=state.available_drivers + state.required_drivers,
+            max_capacity=state.max_capacity,
+            status=state.status,
+        )
+        for state in states.values()
+        if zone_id is None or state.zone_id == zone_id
+    ]
+    return results
+
+
+@app.get("/events", response_model=list[EventRecord], tags=["Events"])
+def get_events(
+    zone_id: str | None = Query(default=None, description="Optional zone ID filter"),
+    event_status: EventStatus | None = Query(
+        default=None, alias="status", description="Optional event status filter"
+    ),
+    db: Session | None = Depends(get_optional_db),
+) -> list[EventRecord]:
+    """Return Bengaluru events with venue, timing, attendance, and status."""
+    zones, _, _, events, _ = _load_validated_data(db)
+    _validate_zone_filter(zone_id, {zone.zone_id for zone in zones})
+
+    enriched: list[EventRecord] = []
+    for event in events:
+        if (zone_id is None or event.zone_id == zone_id) and (
+            event_status is None or event.status == event_status
+        ):
+            enriched.append(
+                event.model_copy(
+                    update={
+                        "id": event.event_id,
+                        "zone": event.zone_id,
+                        "lat": event.latitude,
+                        "lng": event.longitude,
+                        "start": _hhmm_to_decimal_hour(event.start_time),
+                        "end": _hhmm_to_decimal_hour(event.end_time),
+                        "attendance": event.estimated_attendance,
+                    }
+                )
+            )
+    return enriched
+
+
+@app.get("/predict", tags=["Predictions"])
+def get_predictions(
+    zone_id: str | None = Query(default=None, description="Optional zone ID filter"),
+    hour: float | None = Query(default=None, description="Decimal hour for ML forecast"),
+    scenario: str | None = Query(default=None, description="'normal' or 'event'"),
+    interval: int | None = Query(default=None, description="Trend interval in minutes"),
+    db: Session | None = Depends(get_optional_db),
+):
+    """Return zone-level 15-minute demand predictions (ML-backed when hour/scenario given)."""
+    if hour is not None or scenario is not None or interval is not None:
+        return ml_service.predict_for_frontend(
+            hour=hour if hour is not None else 18.0,
+            scenario=scenario or "event",
+            interval_minutes=interval if interval is not None else 60,
+        )
+
+    zones, predictions, _, _, _ = _load_validated_data(db)
+    _validate_zone_filter(zone_id, {zone.zone_id for zone in zones})
+
+    return [
+        prediction
+        for prediction in predictions
+        if zone_id is None or prediction.zone_id == zone_id
+    ]
+
+
+@app.get("/drivers", response_model=list[DriverFrontendRecord], tags=["Drivers"])
+def get_drivers(
+    zone_id: str | None = Query(default=None, description="Optional current zone ID filter"),
+    driver_status: str | None = Query(
+        default=None, alias="status", description="Optional driver status filter"
+    ),
+    db: Session | None = Depends(get_optional_db),
+) -> list[DriverFrontendRecord]:
+    """Return drivers with current zone, zone coordinates, and frontend-compatible status."""
+    zones, _, drivers, _, _ = _load_validated_data(db)
+    zone_by_id = {zone.zone_id: zone for zone in zones}
+    _validate_zone_filter(zone_id, set(zone_by_id.keys()))
+
+    normalized_filter = (
+        FRONTEND_TO_DRIVER_STATUS.get(driver_status.lower(), driver_status)
+        if driver_status is not None
+        else None
+    )
+
+    results: list[DriverFrontendRecord] = []
+    for driver in drivers:
+        if (zone_id is None or driver.current_zone == zone_id) and (
+            normalized_filter is None or driver.status == normalized_filter
+        ):
+            zone_obj = zone_by_id.get(driver.current_zone)
+            results.append(
+                DriverFrontendRecord(
+                    id=driver.driver_id,
+                    driver_id=driver.driver_id,
+                    zone=driver.current_zone,
+                    current_zone=driver.current_zone,
+                    lat=zone_obj.latitude if zone_obj else 12.9716,
+                    lng=zone_obj.longitude if zone_obj else 77.5946,
+                    status=DRIVER_STATUS_TO_FRONTEND.get(driver.status, "available"),  # type: ignore[arg-type]
+                    willing_to_reposition=driver.willing_to_reposition,
+                )
+            )
+    return results
+
+
+@app.get("/reposition", tags=["Repositioning"])
+def get_reposition_moves(
+    hour: float = Query(default=18.0, description="Decimal hour for demand forecast"),
+    scenario: str = Query(default="event", description="'normal' or 'event'"),
+    db: Session | None = Depends(get_optional_db),
+) -> list[dict]:
+    """Run ML demand prediction + Dijkstra + greedy repositioning for the frontend."""
+    zones, predictions, drivers, events, road_graph = _load_validated_data(db)
+
+    try:
+        ml_demand = ml_service.predict_zones_for_hour(hour=hour, scenario=scenario)
+        now_ist = datetime.now(IST)
+        predictions = [
+            PredictionRecord(
+                zone_id=z.zone_id,
+                predicted_demand=float(ml_demand.get(z.zone_id, 0)),
+                timestamp=now_ist,
+                event_influence=(scenario == "event"),
+            )
+            for z in zones
+        ]
+    except Exception:
+        pass
+
+    result = generate_recommendations(
+        zones=zones,
+        predictions=predictions,
+        drivers=drivers,
+        events=events if scenario == "event" else [],
+        road_graph=road_graph,
+    )
+
+    states = build_zone_states(zones=zones, predictions=predictions, drivers=drivers)
+    zone_by_name = {z.name: z for z in zones}
+    moves: list[dict] = []
+    for rec in result["recommendations"]:
+        from_zone = zone_by_name.get(rec["from_zone"])
+        to_zone = zone_by_name.get(rec["to_zone"])
+        from_id = from_zone.zone_id if from_zone else rec["from_zone"]
+        to_id = to_zone.zone_id if to_zone else rec["to_zone"]
+        km_val = float(rec["estimated_distance_km"])
+        travel_min = int(round((km_val / 22.0) * 60))
+        to_state = states.get(to_id)
+        from_state = states.get(from_id)
+        dest_short = max(0, to_state.required_drivers - to_state.available_drivers) if to_state else 0
+        expected_rides = round(max(0.0, 2.0 - km_val / 22.0) * 2.0, 1)
+        earnings = int(round(expected_rides * 180))
+        cost = int(round(km_val * 5))
+        moves.append(
+            {
+                "driverId": rec["driver_id"],
+                "from": from_id,
+                "to": to_id,
+                "km": km_val,
+                "travelMin": travel_min,
+                "reason": rec["reason"],
+                "lat": from_zone.latitude if from_zone else 12.9716,
+                "lng": from_zone.longitude if from_zone else 77.5946,
+                "driversNeeded": dest_short,
+                "destShort": dest_short,
+                "expectedRides": expected_rides,
+                "earnings": earnings,
+                "cost": cost,
+                "stayEarnings": 360,
+                "netGain": earnings - cost - 360,
+                "willingness": 75,
+                "sourceAvailable": from_state.available_drivers if from_state else 0,
+                "sourceNeeded": from_state.required_drivers if from_state else 0,
+                "sourceReserve": int(math.ceil((from_state.required_drivers if from_state else 0) * 0.1)),
+                "sourceSpare": max(0, (from_state.net_balance if from_state else 0)),
+            }
+        )
+    return moves
+
+
+@app.post("/reposition", response_model=RepositionResponse, tags=["Repositioning"])
+def run_reposition(
+    payload: RepositionRequest | None = None,
+    db: Session | None = Depends(get_optional_db),
+) -> RepositionResponse:
+    """Run the event-aware Dijkstra + greedy driver repositioning workflow."""
+    default_zones, default_predictions, default_drivers, default_events, default_graph = (
+        _load_validated_data(db)
+    )
+
+    if payload is None:
+        zones = default_zones
+        predictions = default_predictions
+        drivers = default_drivers
+        events = default_events
+        road_graph = default_graph
+        weights = None
+        reference_time = None
+        max_distance_km = None
+        demand_includes_event = True
+    else:
+        zones = payload.zones if payload.zones is not None else default_zones
+        predictions = (
+            payload.predictions if payload.predictions is not None else default_predictions
+        )
+        drivers = payload.drivers if payload.drivers is not None else default_drivers
+        events = payload.events if payload.events is not None else default_events
+        weights = payload.weights
+        reference_time = payload.reference_time
+        max_distance_km = payload.max_distance_km
+        demand_includes_event = payload.demand_includes_event
+
+        if payload.edges is not None:
+            zone_ids = {zone.zone_id for zone in zones}
+            for edge in payload.edges:
+                if edge.from_zone not in zone_ids or edge.to_zone not in zone_ids:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"Road edge ({edge.from_zone}, {edge.to_zone}) references "
+                            "an unknown zone_id."
+                        ),
+                    )
+            road_graph = RoadGraph.from_edges(
+                [(edge.from_zone, edge.to_zone, edge.distance_km) for edge in payload.edges],
+                nodes=zone_ids,
+                bidirectional=True,
+            )
+        else:
+            road_graph = default_graph
+
+    try:
+        result = generate_recommendations(
+            zones=zones,
+            predictions=predictions,
+            drivers=drivers,
+            events=events,
+            road_graph=road_graph,
+            weights=weights,
+            reference_time=reference_time,
+            max_travel_distance_km=max_distance_km,
+            demand_includes_event=demand_includes_event,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    if db is not None and payload is None and result["recommendations"]:
+        zone_name_to_id = {zone.name: zone.zone_id for zone in zones}
+        db_items = [
+            RepositionRecommendationDBBase(
+                driver_id=rec["driver_id"],
+                source_zone_id=zone_name_to_id[rec["from_zone"]],
+                destination_zone_id=zone_name_to_id[rec["to_zone"]],
+                estimated_distance_km=rec["estimated_distance_km"],
+                priority_score=rec["priority_score"],
+                reason=rec["reason"],
+            )
+            for rec in result["recommendations"]
+        ]
+        save_reposition_recommendations(db, db_items)
+
+    return RepositionResponse.model_validate(result)
+
+
+@app.get("/dashboard", response_model=DashboardResponse, tags=["Dashboard"])
+def get_dashboard(
+    db: Session | None = Depends(get_optional_db),
+) -> DashboardResponse:
+    """Return aggregated operational metrics and zone-wise supply-demand summaries."""
+    zones, predictions, drivers, events, road_graph = _load_validated_data(db)
+    states = build_zone_states(zones=zones, predictions=predictions, drivers=drivers)
+    reposition_result = generate_recommendations(
+        zones=zones,
+        predictions=predictions,
+        drivers=drivers,
+        events=events,
+        road_graph=road_graph,
+    )
+
+    available_count = sum(1 for d in drivers if d.status == "Available")
+    busy_count = sum(1 for d in drivers if d.status == "Busy")
+    offline_count = sum(1 for d in drivers if d.status == "Offline")
+    repositioning_count = sum(1 for d in drivers if d.status == "Repositioning")
+
+    shortage_count = sum(1 for state in states.values() if state.status == "shortage")
+    surplus_count = sum(1 for state in states.values() if state.status == "surplus")
+    balanced_count = sum(1 for state in states.values() if state.status == "balanced")
+
+    upcoming_events = sum(1 for event in events if event.status == "upcoming")
+    total_predicted_demand = round(sum(state.predicted_demand for state in states.values()), 2)
+
+    summaries = [
+        ZoneDashboardSummary(
+            zone_id=state.zone_id,
+            zone_name=state.name,
+            available_drivers=state.available_drivers,
+            required_drivers=state.required_drivers,
+            predicted_demand=state.predicted_demand,
+            max_capacity=state.max_capacity,
+            net_balance=state.net_balance,
+            status=state.status,
+        )
+        for state in states.values()
+    ]
+
+    return DashboardResponse(
+        total_zones=len(zones),
+        total_drivers=len(drivers),
+        available_drivers=available_count,
+        busy_drivers=busy_count,
+        offline_drivers=offline_count,
+        repositioning_drivers=repositioning_count,
+        shortage_zone_count=shortage_count,
+        surplus_zone_count=surplus_count,
+        balanced_zone_count=balanced_count,
+        upcoming_event_count=upcoming_events,
+        total_predicted_demand=total_predicted_demand,
+        total_recommendations=int(reposition_result["total_recommendations"]),
+        model=ml_service.get_model_name(),
+        zone_summaries=summaries,
+    )
+
+
+@app.post("/signup", response_model=LoginResponse, tags=["Auth"])
+def user_signup(
+    payload: SignupRequest,
+    db: Session | None = Depends(get_optional_db),
+) -> LoginResponse:
+    """Register a new driver or Control Centre operator in `driver_credentials`."""
+    if db is not None:
+        try:
+            created = register_user_credential(
+                db,
+                login_name=payload.loginName,
+                password=payload.password,
+                role=payload.role,
+                driver_id=payload.driverId,
+            )
+            return LoginResponse(**created)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+    account_id = (payload.driverId or payload.loginName).strip().upper()
+    return LoginResponse(
+        driverId=account_id,
+        loginName=payload.loginName.strip(),
+        role=payload.role,
+    )
+
+
+@app.post("/login", response_model=LoginResponse, tags=["Auth"])
+def driver_login(
+    payload: LoginRequest,
+    db: Session | None = Depends(get_optional_db),
+) -> LoginResponse:
+    """Authenticate driver or operator and persist/verify credentials in PostgreSQL."""
+    identifier = (payload.loginName or payload.driverId or "").strip()
+    secret = (payload.password or payload.pin or "").strip()
+    if not identifier or not secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid login name or password",
+        )
+
+    if db is not None:
+        user = authenticate_and_store_driver_login(
+            db, identifier=identifier, secret=secret, role=payload.role
+        )
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid login name or password",
+            )
+        return LoginResponse(**user)
+
+    _, _, drivers, _, _ = _load_validated_data(None)
+    cleaned_id = identifier.upper()
+    if not any(d.driver_id == cleaned_id for d in drivers) or secret != "1234":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid login name or password",
+        )
+    return LoginResponse(driverId=cleaned_id, loginName=cleaned_id, role=payload.role or "driver")
+
+
+@app.post("/forgot-password/verify", response_model=LoginResponse, tags=["Auth"])
+def forgot_password_verify(
+    payload: ForgotPasswordVerifyRequest,
+    db: Session | None = Depends(get_optional_db),
+) -> LoginResponse:
+    """Verify User Name + Driver ID before proceeding to password reset."""
+    if db is not None:
+        user = verify_driver_identity(db, payload.loginName, payload.driverId)
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User Name and Driver ID do not match any account",
+            )
+        return LoginResponse(**user)
+
+    return LoginResponse(
+        driverId=payload.driverId.strip().upper(),
+        loginName=payload.loginName.strip(),
+        role="driver",
+    )
+
+
+@app.post("/forgot-password/reset", tags=["Auth"])
+def forgot_password_reset(
+    payload: ForgotPasswordResetRequest,
+    db: Session | None = Depends(get_optional_db),
+) -> dict[str, str]:
+    """Reset password in `driver_credentials` after User Name + Driver ID verification."""
+    if db is not None:
+        ok = reset_driver_password(db, payload.loginName, payload.driverId, payload.newPassword)
+        if not ok:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User Name and Driver ID do not match any account",
+            )
+    return {"status": "ok", "message": "Password updated successfully"}
+
+
+@app.get("/responses", tags=["Drivers"])
+def get_driver_responses(
+    db: Session | None = Depends(get_optional_db),
+) -> dict[str, dict[str, str | None]]:
+    """Return persisted driver responses for repositioning offers."""
+    if db is None:
+        return {}
+    return fetch_driver_responses(db)
+
+
+@app.post("/responses/{driver_id}", tags=["Drivers"])
+def post_driver_response(
+    driver_id: str,
+    payload: DriverOfferResponsePayload,
+    db: Session | None = Depends(get_optional_db),
+) -> dict[str, str | None]:
+    """Persist a driver's accept/decline/completed response in PostgreSQL."""
+    if db is None:
+        return {"status": payload.status, "to": payload.to}
+    try:
+        return upsert_driver_response(db, driver_id, payload.status, payload.to)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@app.get("/model-performance", tags=["Predictions"])
+def get_model_performance() -> dict:
+    """Return ML model evaluation metrics and actual vs. predicted hourly curve."""
+    return ml_service.get_model_performance()
