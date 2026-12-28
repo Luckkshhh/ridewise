@@ -33,6 +33,7 @@ export default function App() {
   const [declined, setDeclined] = useState([])
   const [driverId, setDriverId] = useState(null)
   const [session, setSession] = useState(() => { try { return sessionStorage.getItem('rw_driver') } catch { return null } })
+  const [centreSession, setCentreSession] = useState(() => { try { return sessionStorage.getItem('rw_centre') } catch { return null } })
   const [serverResp, setServerResp] = useState({})
   const [completed, setCompleted] = useState([])
   const [selMove, setSelMove] = useState(null)
@@ -112,9 +113,17 @@ export default function App() {
   const cc = { tc, lang: ccLang, scenario: sd.scenario, pending: data.sim !== sim, error, traffic: data[sd.scenario].traffic, events: base.events, fleet: drivers, onRefresh: () => setTick(n => n + 1),
     onAccept: m => approve([m]), onReject: m => isLive ? send([m], 'declined') : setDeclined(d => [...d, m.driverId]), before, after, moves: data.moves, status: respond, zoneName, drivers: base.drivers, afterDrivers, sim: sd, at: data.at, live: isLive,
     selZone: selected, setSelZone: id => setSelected(s => s === id ? null : id), selMove, setSelMove: id => setSelMove(s => s === id ? null : id) }
-  const signIn = (id, pin) => api.login(id, pin).then(r => { try { sessionStorage.setItem('rw_driver', r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId) })
-  if (ui === 'driver' && !(session && base.drivers.some(d => d.id === session))) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} onSignIn={signIn} />
-  if (ui === 'driver') return <DriverApp lang={lang} setLang={chooseLang} c={{ me, orig: base.drivers.find(d => d.id === meId), mv, status: mv ? respond(meId) : 'none',
+  const signIn = (name, pw, role = 'driver') => api.login(name, pw, role).then(r => {
+    if (role === 'operator') { try { sessionStorage.setItem('rw_centre', r.loginName || r.driverId) } catch {} setCentreSession(r.loginName || r.driverId); return }
+    try { sessionStorage.setItem('rw_driver', r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId)
+  })
+  const signUp = (name, pw, role = 'driver', dId = '') => api.signup(name, pw, role, dId).then(r => {
+    if (role === 'operator') { try { sessionStorage.setItem('rw_centre', r.loginName || r.driverId) } catch {} setCentreSession(r.loginName || r.driverId); return }
+    try { sessionStorage.setItem('rw_driver', r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId)
+  })
+  if (ui === 'driver' && !session) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} role="driver" onSignIn={signIn} onSignUp={signUp} />
+  if (ui === 'centre' && !centreSession) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} role="operator" onSignIn={signIn} onSignUp={signUp} />
+  if (ui === 'driver') return <DriverApp lang={lang} setLang={chooseLang} c={{ me: me ?? drivers[0], orig: base.drivers.find(d => d.id === meId) ?? base.drivers[0], mv, status: mv ? respond(meId) : 'none',
     stats: before, trend: data[sd.scenario].trend, sim: sd, driverIds, moveIds: data.moves.map(m => m.driverId), setDriverId, zones: base.zones, live: isLive,
     onAccept: () => approve([{ driverId: meId, to: mv.to }]), onDecline: () => isLive ? send([{ driverId: meId, to: mv.to }], 'declined') : setDeclined(d => [...d, meId]),
     onLogout: () => { try { sessionStorage.removeItem('rw_driver') } catch {} setSession(null); setDriverId(null) },
@@ -122,7 +131,7 @@ export default function App() {
     onUndo: () => isLive ? send([{ driverId: meId, to: mv?.to }], 'pending') : (setApproved(a => { const n = { ...a }; delete n[meId]; return n }), setDeclined(d => d.filter(x => x !== meId)), setCompleted(c => c.filter(x => x !== meId))) }} />
   return <div className="app">
     <nav><h1 className="brand"><i className="logo">R</i>RideWise</h1>{Object.entries(GROUPS).map(([g, ps]) => <div key={g} className="group"><span>{tc(g)}</span>{ps.map(q => <button key={q} className={q === page ? 'on' : ''} onClick={() => setPage(q)}>{tc('p:' + q)}</button>)}</div>)}
-      <a className="switch" href="#driver">{tc('openDriver')}</a><a className="switch" href="#">{tc('allInterfaces')}</a><small>{tc('support')} {base.info.model}</small></nav>
+      <a className="switch" href="#driver">{tc('openDriver')}</a><a className="switch" href="#">{tc('allInterfaces')}</a><button type="button" className="switch" onClick={() => { try { sessionStorage.removeItem('rw_centre') } catch {} setCentreSession(null) }}>Log out ({centreSession})</button><small>{tc('support')} {base.info.model}</small></nav>
     <main>
       <div className="page-head"><h1>{page === 'Command Centre' ? tc('tCommand') : tc('p:' + page)}</h1>{(page === 'Command Centre' || ccLang === 'en') && <p>{page === 'Command Centre' ? tc('subCommand') : SUB[page]}</p>}</div>
       <header className="panel toolbar controls"><span className={`badge ${isLive ? 'high' : 'medium'}`}>{isLive ? tc('liveApi') : tc('simulated')}</span>

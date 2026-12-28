@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { MapContainer, TileLayer, Polygon, Polyline, CircleMarker, Tooltip } from 'react-leaflet'
+import { verifyForgotPassword, resetPassword } from '../api/client'
 import { LANGS, makeT, zoneLabel } from '../i18n'
 import { level } from '../logic'
 import { demandIn } from '../profit'
@@ -10,19 +11,154 @@ const NAMES = ['Ravi', 'Suresh', 'Manjunath', 'Kiran', 'Prakash', 'Mahesh', 'Ani
 const LV = { low: '#9AA7B8', mod: '#E3A33B', high: '#2E9E6B' }
 const TABS = [['home', 'tHome'], ['map', 'tMap'], ['profile', 'tProfile']]
 
-export function SignIn({ lang, setLang, hint, onSignIn }) {
-  const t = makeT(lang), [id, setId] = useState(''), [pin, setPin] = useState(''), [bad, setBad] = useState(false), [busy, setBusy] = useState(false)
-  const submit = e => { e.preventDefault(); setBusy(true); setBad(false); onSignIn(id.trim().toUpperCase(), pin.trim()).catch(() => setBad(true)).finally(() => setBusy(false)) }
+function PasswordInput({ id, label, value, onChange, autoComplete, minLength, placeholder }) {
+  const [visible, setVisible] = useState(false)
+
+  return <label>{label}<span className="password-input">
+    <input id={id} type={visible ? 'text' : 'password'} value={value} onChange={onChange} autoComplete={autoComplete} minLength={minLength} placeholder={placeholder} required />
+    <button type="button" className="password-toggle" aria-label={visible ? 'Hide password' : 'Show password'} aria-pressed={visible} onClick={() => setVisible(v => !v)}>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        {visible
+          ? <><path d="M3 3l18 18" /><path d="M10.6 10.6a2 2 0 002.8 2.8" /><path d="M9.9 5.2A10.8 10.8 0 0112 5c5 0 9 4 10 7a11.8 11.8 0 01-3.1 4.5" /><path d="M6.2 6.2A12.4 12.4 0 002 12c1 3 5 7 10 7 1 0 2-.2 2.9-.5" /></>
+          : <><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /></>}
+      </svg>
+    </button>
+  </span></label>
+}
+
+export function SignIn({ lang, setLang, hint, role = 'driver', onSignIn, onSignUp }) {
+  const t = makeT(lang)
+  const [mode, setMode] = useState('signin')
+  const [loginName, setLoginName] = useState('')
+  const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [resetDriverId, setResetDriverId] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmNewPassword, setConfirmNewPassword] = useState('')
+  const [verified, setVerified] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const isSignUp = mode === 'signup'
+  const isForgot = mode === 'forgot'
+  const title = isForgot
+    ? 'Forgot password'
+    : role === 'operator'
+      ? (isSignUp ? 'Control Centre Sign up' : 'Control Centre Sign in')
+      : (isSignUp ? 'Driver Sign up' : 'Driver Sign in')
+
+  const switchMode = next => {
+    setMode(next)
+    setErr('')
+    setMsg('')
+    setVerified(false)
+    setPassword('')
+    setConfirmPassword('')
+    setNewPassword('')
+    setConfirmNewPassword('')
+  }
+
+  const submitAuth = e => {
+    e.preventDefault()
+    setErr('')
+    setMsg('')
+    if (isSignUp && password.trim().length < 8) {
+      setErr('Password must be at least 8 characters')
+      return
+    }
+    if (isSignUp && password !== confirmPassword) {
+      setErr('Passwords do not match')
+      return
+    }
+    setBusy(true)
+    const fn = isSignUp
+      ? onSignUp(loginName.trim(), password.trim(), role)
+      : onSignIn(loginName.trim(), password.trim(), role)
+    fn.catch(ex => setErr(ex?.message || t('badLogin'))).finally(() => setBusy(false))
+  }
+
+  const submitVerify = e => {
+    e.preventDefault()
+    setErr('')
+    setMsg('')
+    setBusy(true)
+    verifyForgotPassword(loginName.trim(), resetDriverId.trim())
+      .then(() => { setVerified(true); setMsg('Driver verified. Enter your new password.') })
+      .catch(ex => setErr(ex?.message || 'Verification failed'))
+      .finally(() => setBusy(false))
+  }
+
+  const submitReset = e => {
+    e.preventDefault()
+    setErr('')
+    setMsg('')
+    if (newPassword !== confirmNewPassword) {
+      setErr('New passwords do not match')
+      return
+    }
+    setBusy(true)
+    resetPassword(loginName.trim(), resetDriverId.trim(), newPassword.trim())
+      .then(() => {
+        switchMode('signin')
+        setMsg('Password updated. You can now sign in.')
+      })
+      .catch(ex => setErr(ex?.message || 'Password reset failed'))
+      .finally(() => setBusy(false))
+  }
+
   return <div className="driver" lang={lang}>
     <header className="dhead"><b className="brand"><i className="logo">R</i>RideWise</b>
       <select aria-label={t('language')} value={lang} onChange={e => setLang(e.target.value)}>{LANGS.map(([k, n]) => <option key={k} value={k}>{n}</option>)}</select></header>
-    <section className="panel"><h2 className="big">{t('signIn')}</h2>
-      <form onSubmit={submit} className="signin">
-        <label>{t('driverId')}<input type="text" value={id} onChange={e => setId(e.target.value)} autoCapitalize="characters" autoComplete="username" required /></label>
-        <label>{t('pin')}<input type="password" inputMode="numeric" value={pin} onChange={e => setPin(e.target.value)} autoComplete="current-password" required /></label>
-        {bad && <p className="notice bad" role="alert">{t('badLogin')}</p>}
-        <button className="primary lg" disabled={busy}>{t('signInBtn')}</button></form>
-      <small>{t('demoNote', { id: hint })}</small></section>
+    <section className="panel"><h2 className="big">{title}</h2>
+      {!isForgot && (
+        <div className="seg" style={{ marginBottom: 12 }}>
+          <button type="button" className={!isSignUp ? 'on' : ''} onClick={() => switchMode('signin')}>Sign in</button>
+          <button type="button" className={isSignUp ? 'on' : ''} onClick={() => switchMode('signup')}>Sign up</button>
+        </div>
+      )}
+
+      {!isForgot && (
+        <form onSubmit={submitAuth} className="signin">
+          <label>User Name<input type="text" value={loginName} onChange={e => setLoginName(e.target.value)} autoComplete="username" placeholder="Enter your user name" required /></label>
+          <PasswordInput id="auth-password" label="Password" value={password} onChange={e => setPassword(e.target.value)} autoComplete={isSignUp ? 'new-password' : 'current-password'} minLength={isSignUp ? 8 : undefined} placeholder="Enter your password" />
+          {isSignUp && (
+            <PasswordInput id="confirm-password" label="Confirm password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} autoComplete="new-password" placeholder="confirm your password" />
+          )}
+          {msg && <p className="notice ok" role="status">{msg}</p>}
+          {err && <p className="notice bad" role="alert">{err}</p>}
+          <button className="primary lg" disabled={busy}>{isSignUp ? 'Create account' : t('signInBtn')}</button>
+        </form>
+      )}
+
+      {!isForgot && !isSignUp && (
+        <div style={{ marginTop: 10 }}>
+          <button type="button" className="switch" onClick={() => switchMode('forgot')}>Forgot password?</button>
+        </div>
+      )}
+
+      {isForgot && !verified && (
+        <form onSubmit={submitVerify} className="signin">
+          <label>User Name<input type="text" value={loginName} onChange={e => setLoginName(e.target.value)} autoComplete="username" placeholder="Enter your user name" required /></label>
+          <label>Driver ID<input type="text" value={resetDriverId} onChange={e => setResetDriverId(e.target.value)} autoCapitalize="characters" placeholder={hint} required /></label>
+          {err && <p className="notice bad" role="alert">{err}</p>}
+          <button className="primary lg" disabled={busy}>Verify Driver ID</button>
+          <button type="button" className="lg" onClick={() => switchMode('signin')}>Back to Sign in</button>
+        </form>
+      )}
+
+      {isForgot && verified && (
+        <form onSubmit={submitReset} className="signin">
+          {msg && <p className="notice ok" role="status">{msg}</p>}
+          <PasswordInput label="New password" value={newPassword} onChange={e => setNewPassword(e.target.value)} autoComplete="new-password" placeholder="Enter your password" />
+          <PasswordInput label="Confirm new password" value={confirmNewPassword} onChange={e => setConfirmNewPassword(e.target.value)} autoComplete="new-password" placeholder="confirm your password" />
+          {err && <p className="notice bad" role="alert">{err}</p>}
+          <button className="primary lg" disabled={busy}>Update password</button>
+          <button type="button" className="lg" onClick={() => switchMode('signin')}>Back to Sign in</button>
+        </form>
+      )}
+
+    </section>
   </div>
 }
 export default function DriverApp({ lang, setLang, c }) {

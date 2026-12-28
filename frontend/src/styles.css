@@ -100,7 +100,7 @@ background:#fff;color:var(--text);border:0;border-top:1px solid var(--line);z-in
 
 .mt{margin-top:18px}.notice.bad{background:#FAE4E4;color:#A33A3A}
 .signin{display:flex;flex-direction:column;gap:14px;margin-top:8px}.signin label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px}
-.signin input{width:100%;min-height:48px;font-size:16px;border-radius:12px}button:disabled{opacity:.6;cursor:default}
+.signin input{width:100%;min-height:48px;font-size:16px;border-radius:12px}.password-input{position:relative;display:flex;align-items:center}.signin .password-input input{padding-right:48px}.password-toggle{position:absolute;right:4px;width:40px;height:40px;min-height:40px;padding:8px;border:0;background:transparent;color:var(--muted)}.password-toggle:hover{background:transparent;border-color:transparent;color:var(--text)}button:disabled{opacity:.6;cursor:default}
 .landing{max-width:880px;margin:0 auto;padding:32px 20px 56px;display:flex;flex-direction:column;gap:24px}.landing .brand{margin:0;color:var(--navy)}
 .landing h1{font-size:28px;font-weight:600;line-height:1.25;letter-spacing:-.02em;color:var(--navy)}.landing p{color:var(--muted);font-size:16px;margin:8px 0 0}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:20px}

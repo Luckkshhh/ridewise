@@ -9,6 +9,5 @@ export default function Landing() {
       <a className="panel card" href="#centre"><span className="badge medium">For operators</span><h2>Control centre</h2>
         <p>Demand forecast, shortage and surplus zones, driver allocation with reasons, and a before-and-after simulation.</p><b>Open the control centre →</b></a>
     </div>
-    <small>Prototype. It uses simulated Bengaluru data unless a backend is connected; the badge on each screen says which.</small>
   </div>
 }
