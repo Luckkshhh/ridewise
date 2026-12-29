@@ -115,18 +115,18 @@ export default function App() {
     selZone: selected, setSelZone: id => setSelected(s => s === id ? null : id), selMove, setSelMove: id => setSelMove(s => s === id ? null : id) }
   const signIn = (name, pw, role = 'driver') => api.login(name, pw, role).then(r => {
     if (role === 'operator') { try { sessionStorage.setItem('rw_centre', r.loginName || r.driverId) } catch {} setCentreSession(r.loginName || r.driverId); return }
-    try { sessionStorage.setItem('rw_driver', r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId)
+    try { sessionStorage.setItem('rw_driver', r.driverId); sessionStorage.setItem('rw_name', r.loginName || r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId)
   })
   const signUp = (name, pw, role = 'driver', dId = '') => api.signup(name, pw, role, dId).then(r => {
     if (role === 'operator') { try { sessionStorage.setItem('rw_centre', r.loginName || r.driverId) } catch {} setCentreSession(r.loginName || r.driverId); return }
-    try { sessionStorage.setItem('rw_driver', r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId)
+    try { sessionStorage.setItem('rw_driver', r.driverId); sessionStorage.setItem('rw_name', r.loginName || r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId)
   })
   if (ui === 'driver' && !session) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} role="driver" onSignIn={signIn} onSignUp={signUp} />
   if (ui === 'centre' && !centreSession) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} role="operator" onSignIn={signIn} onSignUp={signUp} />
-  if (ui === 'driver') return <DriverApp lang={lang} setLang={chooseLang} c={{ me: me ?? drivers[0], orig: base.drivers.find(d => d.id === meId) ?? base.drivers[0], mv, status: mv ? respond(meId) : 'none',
+  if (ui === 'driver') return <DriverApp lang={lang} setLang={chooseLang} c={{ name: (() => { try { return sessionStorage.getItem('rw_name') } catch { return null } })() || session, account: session, linked: base.drivers.some(d => d.id === session), me: me ?? drivers[0], orig: base.drivers.find(d => d.id === meId) ?? base.drivers[0], mv, status: mv ? respond(meId) : 'none',
     stats: before, trend: data[sd.scenario].trend, sim: sd, driverIds, moveIds: data.moves.map(m => m.driverId), setDriverId, zones: base.zones, live: isLive,
     onAccept: () => approve([{ driverId: meId, to: mv.to }]), onDecline: () => isLive ? send([{ driverId: meId, to: mv.to }], 'declined') : setDeclined(d => [...d, meId]),
-    onLogout: () => { try { sessionStorage.removeItem('rw_driver') } catch {} setSession(null); setDriverId(null) },
+    onLogout: () => { try { sessionStorage.removeItem('rw_driver'); sessionStorage.removeItem('rw_name') } catch {} setSession(null); setDriverId(null) },
     onArrive: () => isLive ? send([{ driverId: meId, to: mv.to }], 'completed') : setCompleted(c => [...c, meId]),
     onUndo: () => isLive ? send([{ driverId: meId, to: mv?.to }], 'pending') : (setApproved(a => { const n = { ...a }; delete n[meId]; return n }), setDeclined(d => d.filter(x => x !== meId)), setCompleted(c => c.filter(x => x !== meId))) }} />
   return <div className="app">

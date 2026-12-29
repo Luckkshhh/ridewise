@@ -7,7 +7,6 @@ import { demandIn } from '../profit'
 import { req30 } from '../logic'
 import { spotFor, navUrl, hs } from '../hotspots'
 import { zonePolygon, ROUTE } from './ZoneMap'
-const NAMES = ['Ravi', 'Suresh', 'Manjunath', 'Kiran', 'Prakash', 'Mahesh', 'Anil', 'Naveen']
 const LV = { low: '#9AA7B8', mod: '#E3A33B', high: '#2E9E6B' }
 const TABS = [['home', 'tHome'], ['map', 'tMap'], ['profile', 'tProfile']]
 
@@ -166,7 +165,7 @@ export default function DriverApp({ lang, setLang, c }) {
   const t = makeT(lang), { me, orig, mv, status, stats, trend, sim, driverIds, moveIds, setDriverId, zones, live } = c
   const zl = z => zoneLabel(lang, z), here = stats.find(z => z.id === orig.zone), dest = mv && zones.find(z => z.id === mv.to)
   const lv = (z, h) => level(demandIn(trend, z.id, sim.hour + h, z.demand), z.available)
-  const mins = mv ? (mv.travelMin ?? Math.round(mv.km / 22 * 60)) : 0, name = NAMES[[...me.id].reduce((a, ch) => a + ch.charCodeAt(0), 0) % NAMES.length]
+  const mins = mv ? (mv.travelMin ?? Math.round(mv.km / 22 * 60)) : 0, name = c.name
   const spot = dest && spotFor(dest.id, stats, orig), dz = dest && stats.find(z => z.id === dest.id)
   const rec = !online ? <p>{t('offMsg')}</p> : mv ? <>
     <p className="muted">{hs(lang, 'spot')}</p><h2 className="big">{t('moveTo', { z: spot?.name ?? zl(dest) })}</h2>
@@ -177,6 +176,10 @@ export default function DriverApp({ lang, setLang, c }) {
     {status === 'declined' && <button className="lg" onClick={c.onUndo}>{t('undo')}</button>}
     {status === 'completed' && <p className="pos">{t('doneMsg', { z: spot?.name ?? zl(dest) })}</p>}
   </> : <><h2 className="big">{t('stay')}</h2><p>{t('stayWhy')}</p></>
+  // A new account has no vehicle record yet: never show another driver's location or suggestions.
+  if (!c.linked) return <div className="driver" lang={lang}><section className="panel"><h2 className="big">{t('hello', { n: name })}</h2><p className="muted">{c.account}</p>
+    <p>{lang === 'kn' ? 'ನಿಮ್ಮ ಖಾತೆ ಇನ್ನೂ ವಾಹನಕ್ಕೆ ಲಿಂಕ್ ಆಗಿಲ್ಲ. ನಿಮ್ಮ ಆಪರೇಟರ್ ಅನ್ನು ಸಂಪರ್ಕಿಸಿ.' : 'Your account is not linked to a vehicle yet. Ask your operator to add your driver ID.'}</p>
+    <button className="lg" onClick={c.onLogout}>{t('logout')}</button></section></div>
   return <div className="driver" lang={lang}>
     <header className="dhead"><b className="brand"><i className="logo">R</i>RideWise</b><button aria-pressed={online} className={online ? 'primary' : ''} onClick={() => setOnline(o => !o)}>{online ? t('online') : t('offline')}</button></header>
     {tab === 'home' && <><p className="muted">{t('hello', { n: name })} · {t('here')}: {zl(here)} {!live && <span className="badge medium">{t('demo')}</span>}</p>
