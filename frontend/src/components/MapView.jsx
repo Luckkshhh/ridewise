@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { MapContainer, TileLayer, Circle, CircleMarker, Polyline, Popup, Tooltip } from 'react-leaflet'
+import { MapContainer, TileLayer, Circle, CircleMarker, Polyline, Tooltip } from 'react-leaflet'
 export const COLORS = { shortage: '#D95757', surplus: '#397BCA', balanced: '#A8B0AA', high: '#E6A23C', low: '#9FBFE3', event: '#1E2A3A' }
 
 export default function MapView({ stats, drivers, events, selected, onSelect, profit, me, routes = [], defaultMode = 'supply' }) {
@@ -24,18 +24,20 @@ export default function MapView({ stats, drivers, events, selected, onSelect, pr
           <Tooltip>{z.name}: {z.demand} requests/h, {z.available} available, {z.needed} needed{profit && `. Your net here: ₹${Math.round(profit[z.id] ?? 0)}`}</Tooltip>
         </Circle>)}
         {show.hotspots && stats.filter(z => z.demand >= avg).map(z => <CircleMarker key={z.id} center={[z.lat, z.lng]}
-          radius={8 + z.demand / 10} interactive={false} pathOptions={{ stroke: false, color: COLORS.high, fillOpacity: 0.35 }} />)}
-        {show.drivers && drivers.filter(d => d.status !== 'offline').map(d => <CircleMarker key={d.id} center={[d.lat, d.lng]} radius={3}
-          pathOptions={{ color: d.status === 'available' ? '#1E2A3A' : '#C9D0CB', fillOpacity: 1 }}>
-          <Popup>{d.id}: {d.status}</Popup></CircleMarker>)}
+          radius={6} interactive={false} pathOptions={{ stroke: false, color: COLORS.high, fillOpacity: 0.35 }} />)}
+        {show.drivers && drivers.filter(d => d.status !== 'offline').map(d => <CircleMarker key={d.id} center={[d.lat, d.lng]} radius={6}
+          pathOptions={{ color: d.status === 'available' ? '#166534' : '#334155', fillOpacity: 1 }}>
+          <Tooltip direction="top" className="zlabel">
+            {d.status === 'available' ? 'Available driver' : 'Busy driver'}
+          </Tooltip></CircleMarker>)}
         {me && routes.map((r, i) => <Polyline key={r.id} positions={[[me.lat, me.lng], [r.lat, r.lng]]} pathOptions={{ color: '#397BCA', weight: i ? 2 : 5, dashArray: i ? '6 8' : null }} />)}
-        {me && <CircleMarker center={[me.lat, me.lng]} radius={9} pathOptions={{ color: '#fff', weight: 3, fillColor: '#397BCA', fillOpacity: 1 }}><Tooltip permanent direction="top">You</Tooltip></CircleMarker>}
-        {show.events && events.map(e => <CircleMarker key={e.id} center={[e.lat, e.lng]} radius={9}
+        {me && <CircleMarker center={[me.lat, me.lng]} radius={6} pathOptions={{ color: '#fff', weight: 3, fillColor: '#397BCA', fillOpacity: 1 }}><Tooltip direction="top">You</Tooltip></CircleMarker>}
+        {show.events && events.map(e => <CircleMarker key={e.id} center={[e.lat, e.lng]} radius={6}
           pathOptions={{ color: '#fff', fillColor: COLORS.event, fillOpacity: 1 }}>
-          <Popup><b>{e.name}</b><br />{e.venue}</Popup></CircleMarker>)}
+          <Tooltip><b>{e.name}</b><br />{e.venue}</Tooltip></CircleMarker>)}
       </MapContainer>
       <div className="legend">{keys.map(k => <span key={k}><i style={{ background: COLORS[k] }} />{k}{mode === 'demand' && ' demand'}</span>)}
-        {mode === 'profit' && <span>Darker green: more net earnings for you</span>}<span><i style={{ background: COLORS.event }} />event</span><span><i style={{ background: '#1E2A3A' }} />available driver</span></div>
+        {mode === 'profit' && <span>Darker green: more net earnings for you</span>}<span><i style={{ background: COLORS.event }} />event</span><span><i style={{ background: '#166534' }} />available driver</span><span><i style={{ background: '#334155' }} />busy driver</span></div>
     </section>
   )
 }

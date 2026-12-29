@@ -11,16 +11,17 @@ import math
 from collections.abc import Generator
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from database.config import get_database_settings
-from database.session import get_db
+from database.session import check_database_connection, get_db
 from models.schemas import (
     DashboardResponse,
     DriverFrontendRecord,
     DriverOfferResponsePayload,
+    DriverStatusUpdatePayload,
     EventRecord,
     EventStatus,
     ForgotPasswordResetRequest,
@@ -41,15 +42,20 @@ from services.db_service import (
     DatabaseQueryError,
     authenticate_and_store_driver_login,
     fetch_driver_responses,
+    find_nearest_zones,
     load_api_inputs_from_db,
     register_user_credential,
+    reset_controller_password,
     reset_driver_password,
     save_reposition_recommendations,
+    update_driver_status,
     upsert_driver_response,
+    verify_controller_identity,
     verify_driver_identity,
 )
 from services.distance import RoadGraph
 from services import ml_service
+from services.ws_manager import ws_manager
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -212,11 +218,24 @@ def get_predictions(
 ):
     """Return zone-level 15-minute demand predictions (ML-backed when hour/scenario given)."""
     if hour is not None or scenario is not None or interval is not None:
-        return ml_service.predict_for_frontend(
-            hour=hour if hour is not None else 18.0,
-            scenario=scenario or "event",
-            interval_minutes=interval if interval is not None else 60,
-        )
+        if db is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database backend is required for ML predictions.",
+            )
+        try:
+            return ml_service.predict_for_frontend(
+                db=db,
+                hour=hour if hour is not None else 18.0,
+                scenario=scenario or "event",
+                interval_minutes=interval if interval is not None else 60,
+                persist=True,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"ML prediction failed: {exc}",
+            ) from exc
 
     zones, predictions, _, _, _ = _load_validated_data(db)
     _validate_zone_filter(zone_id, {zone.zone_id for zone in zones})
@@ -277,20 +296,32 @@ def get_reposition_moves(
     """Run ML demand prediction + Dijkstra + greedy repositioning for the frontend."""
     zones, predictions, drivers, events, road_graph = _load_validated_data(db)
 
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database backend is required for ML repositioning.",
+        )
+
     try:
-        ml_demand = ml_service.predict_zones_for_hour(hour=hour, scenario=scenario)
-        now_ist = datetime.now(IST)
-        predictions = [
-            PredictionRecord(
-                zone_id=z.zone_id,
-                predicted_demand=float(ml_demand.get(z.zone_id, 0)),
-                timestamp=now_ist,
-                event_influence=(scenario == "event"),
-            )
-            for z in zones
-        ]
-    except Exception:
-        pass
+        ml_demand = ml_service.predict_zones_for_hour(
+            db=db, hour=hour, scenario=scenario, persist=True
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"ML demand prediction failed: {exc}",
+        ) from exc
+
+    now_ist = datetime.now(IST)
+    predictions = [
+        PredictionRecord(
+            zone_id=z.zone_id,
+            predicted_demand=float(ml_demand.get(z.zone_id, 0)),
+            timestamp=now_ist,
+            event_influence=(scenario == "event"),
+        )
+        for z in zones
+    ]
 
     result = generate_recommendations(
         zones=zones,
@@ -494,29 +525,25 @@ def user_signup(
     payload: SignupRequest,
     db: Session | None = Depends(get_optional_db),
 ) -> LoginResponse:
-    """Register a new driver or Control Centre operator in `driver_credentials`."""
-    if db is not None:
-        try:
-            created = register_user_credential(
-                db,
-                login_name=payload.loginName,
-                password=payload.password,
-                role=payload.role,
-                driver_id=payload.driverId,
-            )
-            return LoginResponse(**created)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(exc),
-            ) from exc
-
-    account_id = (payload.driverId or payload.loginName).strip().upper()
-    return LoginResponse(
-        driverId=account_id,
-        loginName=payload.loginName.strip(),
-        role=payload.role,
-    )
+    """Create an account with a database-generated driver or controller ID."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database backend is required to create accounts.",
+        )
+    try:
+        created = register_user_credential(
+            db,
+            login_name=payload.loginName,
+            password=payload.password,
+            role=payload.role,
+        )
+        return LoginResponse(**created)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
 
 @app.post("/login", response_model=LoginResponse, tags=["Auth"])
@@ -533,25 +560,24 @@ def driver_login(
             detail="Invalid login name or password",
         )
 
-    if db is not None:
-        user = authenticate_and_store_driver_login(
-            db, identifier=identifier, secret=secret, role=payload.role
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database backend is required for authentication.",
         )
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid login name or password",
-            )
-        return LoginResponse(**user)
 
-    _, _, drivers, _, _ = _load_validated_data(None)
-    cleaned_id = identifier.upper()
-    if not any(d.driver_id == cleaned_id for d in drivers) or secret != "1234":
+    user = authenticate_and_store_driver_login(
+        db,
+        identifier=identifier,
+        secret=secret,
+        role=payload.role,
+    )
+    if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid login name or password",
         )
-    return LoginResponse(driverId=cleaned_id, loginName=cleaned_id, role=payload.role or "driver")
+    return LoginResponse(**user)
 
 
 @app.post("/forgot-password/verify", response_model=LoginResponse, tags=["Auth"])
@@ -559,16 +585,34 @@ def forgot_password_verify(
     payload: ForgotPasswordVerifyRequest,
     db: Session | None = Depends(get_optional_db),
 ) -> LoginResponse:
-    """Verify User Name + Driver ID before proceeding to password reset."""
+    """Verify driver or controller login name before password reset."""
     if db is not None:
-        user = verify_driver_identity(db, payload.loginName, payload.driverId)
+        if payload.role == "operator":
+            user = verify_controller_identity(db, payload.loginName)
+        else:
+            if not payload.driverId or not payload.driverId.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Driver ID is required",
+                )
+            user = verify_driver_identity(db, payload.loginName, payload.driverId)
         if user is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User Name and Driver ID do not match any account",
+                detail="User name does not match an account",
             )
         return LoginResponse(**user)
 
+    if payload.role == "operator":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database backend is required to verify controller accounts.",
+        )
+    if not payload.driverId or not payload.driverId.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Driver ID is required",
+        )
     return LoginResponse(
         driverId=payload.driverId.strip().upper(),
         loginName=payload.loginName.strip(),
@@ -581,14 +625,32 @@ def forgot_password_reset(
     payload: ForgotPasswordResetRequest,
     db: Session | None = Depends(get_optional_db),
 ) -> dict[str, str]:
-    """Reset password in `driver_credentials` after User Name + Driver ID verification."""
+    """Reset a driver or controller password after verifying its login name."""
     if db is not None:
-        ok = reset_driver_password(db, payload.loginName, payload.driverId, payload.newPassword)
+        if payload.role == "operator":
+            ok = reset_controller_password(db, payload.loginName, payload.newPassword)
+        else:
+            if not payload.driverId or not payload.driverId.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Driver ID is required",
+                )
+            ok = reset_driver_password(
+                db,
+                payload.loginName,
+                payload.driverId,
+                payload.newPassword,
+            )
         if not ok:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User Name and Driver ID do not match any account",
+                detail="User name does not match an account",
             )
+    elif payload.role == "operator":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database backend is required to verify controller accounts.",
+        )
     return {"status": "ok", "message": "Password updated successfully"}
 
 
@@ -617,7 +679,140 @@ def post_driver_response(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
+@app.get("/health", tags=["Health"])
+def health_check() -> dict:
+    """Production health check verifying PostgreSQL/PostGIS and ML model availability."""
+    db_status: dict = {"connected": False, "postgis_enabled": False}
+    if app.state.db_settings.use_database_backend:
+        try:
+            db_status = check_database_connection()
+        except Exception as exc:
+            db_status = {"connected": False, "error": str(exc)}
+
+    model_status: dict = {"loaded": False}
+    try:
+        bundle = ml_service.load_model_bundle()
+        model_status = {"loaded": True, "model_name": str(bundle.get("model_name", "unknown"))}
+    except Exception as exc:
+        model_status = {"loaded": False, "error": str(exc)}
+
+    healthy = bool(model_status.get("loaded")) and (
+        not app.state.db_settings.use_database_backend or bool(db_status.get("connected"))
+    )
+    return {
+        "status": "ok" if healthy else "degraded",
+        "database": db_status,
+        "ml_model": model_status,
+        "websocket_clients": ws_manager.connection_count,
+    }
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    """Live WebSocket feed for Control Centre and Driver clients."""
+    await ws_manager.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+
+
+@app.post("/drivers/{driver_id}/location", tags=["Drivers"])
+async def update_driver_location(
+    driver_id: str,
+    payload: dict,
+    db: Session | None = Depends(get_optional_db),
+) -> dict:
+    """Match driver GPS (latitude, longitude) to the nearest zone using PostGIS."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database backend is required to update driver location.",
+        )
+
+    try:
+        lat = float(payload["latitude"])
+        lon = float(payload["longitude"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Valid numeric 'latitude' and 'longitude' are required.",
+        ) from exc
+
+    nearest = find_nearest_zones(db, latitude=lat, longitude=lon, limit=1)
+    if not nearest:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No zones found.")
+
+    best = nearest[0]
+    try:
+        updated = update_driver_status(db, driver_id=driver_id, current_zone_id=best.zone_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    result = {
+        "driver_id": updated.id,
+        "zone": best.zone_id,
+        "zone_name": best.zone_name,
+        "distance_km": best.distance_km,
+        "lat": lat,
+        "lng": lon,
+    }
+    await ws_manager.broadcast("driver_location_updated", result)
+    return result
+
+
+@app.patch("/drivers/{driver_id}/status", tags=["Drivers"])
+async def patch_driver_status(
+    driver_id: str,
+    payload: DriverStatusUpdatePayload,
+    db: Session | None = Depends(get_optional_db),
+) -> dict:
+    """Persist driver status, willingness, or zone updates and broadcast over WebSocket."""
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database backend is required to update driver status.",
+        )
+
+    normalized_status = (
+        FRONTEND_TO_DRIVER_STATUS.get(payload.status.lower(), payload.status)
+        if payload.status is not None
+        else None
+    )
+    try:
+        updated = update_driver_status(
+            db,
+            driver_id=driver_id,
+            status=normalized_status,
+            willing_to_reposition=payload.willing_to_reposition,
+            current_zone_id=payload.current_zone,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    result = {
+        "id": updated.id,
+        "driver_id": updated.id,
+        "zone": updated.current_zone_id,
+        "status": DRIVER_STATUS_TO_FRONTEND.get(updated.status, "available"),
+        "willing_to_reposition": updated.willing_to_reposition,
+        "updated_at": updated.updated_at.isoformat() if updated.updated_at else None,
+    }
+    await ws_manager.broadcast("driver_status_updated", result)
+    return result
+
+
 @app.get("/model-performance", tags=["Predictions"])
-def get_model_performance() -> dict:
+def get_model_performance(
+    db: Session | None = Depends(get_optional_db),
+) -> dict:
     """Return ML model evaluation metrics and actual vs. predicted hourly curve."""
-    return ml_service.get_model_performance()
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database backend is required for model performance metrics.",
+        )
+    return ml_service.get_model_performance(db)

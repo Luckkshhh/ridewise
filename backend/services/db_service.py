@@ -10,15 +10,18 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import hmac
+import re
 from typing import Sequence
 
 from geoalchemy2 import Geography
-from sqlalchemy import Select, cast, func, select
+from sqlalchemy import Select, cast, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from models.db_models import (
     DEFAULT_SRID,
+    ControllerCredential,
     Driver,
     DriverCredential,
     DriverResponse,
@@ -291,6 +294,48 @@ def fetch_reposition_recommendations(
     return _execute_scalars(db, stmt, "reposition recommendations")
 
 
+def save_predictions_upsert(
+    db: Session,
+    items: Sequence[PredictionRecord],
+) -> int:
+    """Persist predictions in PostgreSQL, updating existing (timestamp, zone_id) rows."""
+    if not items:
+        return 0
+
+    try:
+        timestamps = {item.timestamp for item in items}
+        existing_rows = list(
+            db.scalars(
+                select(Prediction).where(Prediction.timestamp.in_(timestamps))
+            ).all()
+        )
+        existing_by_key = {(row.timestamp, row.zone_id): row for row in existing_rows}
+
+        saved = 0
+        for item in items:
+            key = (item.timestamp, item.zone_id)
+            existing = existing_by_key.get(key)
+            if existing is not None:
+                existing.predicted_demand = float(item.predicted_demand)
+                existing.event_influence = bool(item.event_influence)
+            else:
+                db.add(
+                    Prediction(
+                        timestamp=item.timestamp,
+                        zone_id=item.zone_id,
+                        predicted_demand=float(item.predicted_demand),
+                        event_influence=bool(item.event_influence),
+                    )
+                )
+            saved += 1
+
+        db.commit()
+        return saved
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise DatabaseQueryError(f"Failed to persist predictions: {exc}") from exc
+
+
 def save_reposition_recommendations(
     db: Session,
     items: Sequence[RepositionRecommendationDBBase],
@@ -448,8 +493,92 @@ def load_api_inputs_from_db(
     return zones, predictions, drivers, events
 
 
+def update_driver_status(
+    db: Session,
+    driver_id: str,
+    status: str | None = None,
+    willing_to_reposition: bool | None = None,
+    current_zone_id: str | None = None,
+) -> Driver:
+    """Validate and persist driver status, willingness, or zone updates in PostgreSQL."""
+    cleaned_id = driver_id.strip().upper()
+    valid_statuses = {"Available", "Busy", "Offline", "Repositioning"}
+    if status is not None and status not in valid_statuses:
+        raise ValueError(f"Invalid driver status '{status}'. Must be one of {sorted(valid_statuses)}")
+
+    try:
+        driver = db.get(Driver, cleaned_id)
+        if driver is None:
+            raise LookupError(f"Unknown driver_id '{cleaned_id}'")
+
+        if current_zone_id is not None:
+            if db.get(Zone, current_zone_id) is None:
+                raise ValueError(f"Unknown zone_id '{current_zone_id}'")
+            driver.current_zone_id = current_zone_id
+        if status is not None:
+            driver.status = status
+        if willing_to_reposition is not None:
+            driver.willing_to_reposition = willing_to_reposition
+
+        db.commit()
+        db.refresh(driver)
+        return driver
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise DatabaseQueryError(f"Failed to update driver '{cleaned_id}': {exc}") from exc
+
+
 def _hash_pin(pin: str) -> str:
     return hashlib.sha256(pin.strip().encode("utf-8")).hexdigest()
+
+
+_DRIVER_ID_RE = re.compile(r"^KA-D(\d+)$")
+_CONTROLLER_ID_RE = re.compile(r"^KA-C(\d+)$")
+
+
+def _generate_next_driver_id(db: Session) -> str:
+    """Generate the next unique sequential `KA-D###` ID across all driver tables."""
+    # Prevent simultaneous registrations from picking the same ID inside a transaction.
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('ridewise_driver_id_gen'))"))
+
+    existing_ids: set[str] = set()
+    existing_ids.update(db.scalars(select(Driver.id)).all())
+    existing_ids.update(db.scalars(select(DriverCredential.driver_id)).all())
+    existing_ids.update(db.scalars(select(DriverResponse.driver_id)).all())
+
+    max_num = 0
+    for item in existing_ids:
+        match = _DRIVER_ID_RE.match(item.strip().upper())
+        if match:
+            max_num = max(max_num, int(match.group(1)))
+
+    next_num = max_num + 1
+    while True:
+        candidate = f"KA-D{next_num:03d}"
+        if candidate not in existing_ids:
+            return candidate
+        next_num += 1
+
+
+def _generate_next_controller_id(db: Session) -> str:
+    """Generate the next unique sequential `KA-C###` controller ID."""
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('ridewise_controller_id_gen'))"))
+
+    existing_ids = set(db.scalars(select(ControllerCredential.controller_id)).all())
+    max_num = 0
+    for item in existing_ids:
+        match = _CONTROLLER_ID_RE.match(item.strip().upper())
+        if match:
+            max_num = max(max_num, int(match.group(1)))
+
+    next_num = max_num + 1
+    while True:
+        candidate = f"KA-C{next_num:03d}"
+        if candidate not in existing_ids:
+            return candidate
+        next_num += 1
 
 
 def register_user_credential(
@@ -457,9 +586,8 @@ def register_user_credential(
     login_name: str,
     password: str,
     role: str = "driver",
-    driver_id: str | None = None,
 ) -> dict[str, str]:
-    """Create a new credential in `driver_credentials` for a driver or operator."""
+    """Create a driver or controller account and generate its prefixed ID."""
     cleaned_name = login_name.strip()
     cleaned_pw = password.strip()
     if not cleaned_name or not cleaned_pw:
@@ -468,34 +596,53 @@ def register_user_credential(
         raise ValueError("Role must be 'driver' or 'operator'")
 
     try:
-        existing_name = db.scalar(
-            select(DriverCredential).where(func.lower(DriverCredential.login_name) == cleaned_name.lower())
+        existing_driver_name = db.scalar(
+            select(DriverCredential).where(
+                func.lower(DriverCredential.login_name) == cleaned_name.lower()
+            )
         )
-        if existing_name is not None:
+        existing_controller_name = db.scalar(
+            select(ControllerCredential).where(
+                func.lower(ControllerCredential.login_name) == cleaned_name.lower()
+            )
+        )
+        if existing_driver_name is not None or existing_controller_name is not None:
             raise ValueError(f"Login name '{cleaned_name}' is already registered")
 
-        if driver_id and driver_id.strip():
-            account_id = driver_id.strip().upper()
-        elif role == "operator":
-            slug = "".join(ch for ch in cleaned_name.upper() if ch.isalnum() or ch in "-_")[:28]
-            account_id = f"OP-{slug or 'USER'}"
+        if role == "operator":
+            account_id = _generate_next_controller_id(db)
+            credential = ControllerCredential(
+                controller_id=account_id,
+                login_name=cleaned_name,
+                pin_hash=_hash_pin(cleaned_pw),
+                last_login_at=datetime.now(timezone.utc),
+            )
+            result = {"controllerId": account_id, "loginName": cleaned_name, "role": role}
         else:
-            account_id = cleaned_name.upper()[:32]
+            account_id = _generate_next_driver_id(db)
+            default_zone = db.scalar(select(Zone.id).order_by(Zone.id.asc()).limit(1))
+            if default_zone is None:
+                raise ValueError("Cannot create a driver account: no zones are configured")
+            db.add(
+                Driver(
+                    id=account_id,
+                    current_zone_id=default_zone,
+                    status="Available",
+                    willing_to_reposition=True,
+                )
+            )
+            db.flush()
+            credential = DriverCredential(
+                driver_id=account_id,
+                login_name=cleaned_name,
+                pin_hash=_hash_pin(cleaned_pw),
+                last_login_at=datetime.now(timezone.utc),
+            )
+            result = {"driverId": account_id, "loginName": cleaned_name, "role": role}
 
-        existing_id = db.get(DriverCredential, account_id)
-        if existing_id is not None:
-            raise ValueError(f"Account '{account_id}' is already registered")
-
-        cred = DriverCredential(
-            driver_id=account_id,
-            login_name=cleaned_name,
-            role=role,
-            pin_hash=_hash_pin(cleaned_pw),
-            last_login_at=datetime.now(timezone.utc),
-        )
-        db.add(cred)
+        db.add(credential)
         db.commit()
-        return {"driverId": account_id, "loginName": cleaned_name, "role": role}
+        return result
     except SQLAlchemyError as exc:
         db.rollback()
         raise DatabaseQueryError(f"Signup failed: {exc}") from exc
@@ -507,7 +654,7 @@ def authenticate_and_store_driver_login(
     secret: str,
     role: str | None = None,
 ) -> dict[str, str] | None:
-    """Verify credentials by login_name or driver_id and persist/update login."""
+    """Authenticate against the driver or controller credential table."""
     cleaned_id = identifier.strip()
     cleaned_secret = secret.strip()
     if not cleaned_id or not cleaned_secret:
@@ -515,46 +662,39 @@ def authenticate_and_store_driver_login(
 
     try:
         secret_hash = _hash_pin(cleaned_secret)
-        cred = db.scalar(
-            select(DriverCredential).where(
-                func.lower(DriverCredential.login_name) == cleaned_id.lower()
+        if role == "operator":
+            cred = db.scalar(
+                select(ControllerCredential).where(
+                    func.lower(ControllerCredential.login_name) == cleaned_id.lower()
+                )
             )
-        )
-        if cred is None:
+        else:
+            cred = db.scalar(
+                select(DriverCredential).where(
+                    func.lower(DriverCredential.login_name) == cleaned_id.lower()
+                )
+            )
+        if cred is None and role != "operator":
             cred = db.get(DriverCredential, cleaned_id.upper())
 
-        if cred is not None:
-            if cred.pin_hash != secret_hash:
-                return None
-            if role is not None and cred.role != role:
-                return None
-            cred.last_login_at = datetime.now(timezone.utc)
-            db.commit()
-            return {
-                "driverId": cred.driver_id,
-                "loginName": cred.login_name or cred.driver_id,
-                "role": cred.role,
-            }
+        if cred is None:
+            return None
+        if not hmac.compare_digest(cred.pin_hash, secret_hash):
+            return None
 
-        # Backward-compatible demo login for existing drivers (PIN 1234)
-        if role in (None, "driver"):
-            driver = db.get(Driver, cleaned_id.upper())
-            if driver is not None and cleaned_secret == "1234":
-                cred = DriverCredential(
-                    driver_id=driver.id,
-                    login_name=driver.id,
-                    role="driver",
-                    pin_hash=secret_hash,
-                    last_login_at=datetime.now(timezone.utc),
-                )
-                db.add(cred)
-                db.commit()
-                return {
-                    "driverId": driver.id,
-                    "loginName": driver.id,
-                    "role": "driver",
-                }
-        return None
+        cred.last_login_at = datetime.now(timezone.utc)
+        db.commit()
+        if role == "operator":
+            return {
+                "controllerId": cred.controller_id,
+                "loginName": cred.login_name or cred.controller_id,
+                "role": "operator",
+            }
+        return {
+            "driverId": cred.driver_id,
+            "loginName": cred.login_name or cred.driver_id,
+            "role": "driver",
+        }
     except SQLAlchemyError as exc:
         db.rollback()
         raise DatabaseQueryError(f"Driver login failed: {exc}") from exc
@@ -565,7 +705,7 @@ def verify_driver_identity(
     login_name: str,
     driver_id: str,
 ) -> dict[str, str] | None:
-    """Verify that `login_name` and `driver_id` match an account in `driver_credentials`."""
+    """Verify a driver's login name and ID against `driver_credentials`."""
     cleaned_name = login_name.strip()
     cleaned_id = driver_id.strip().upper()
     if not cleaned_name or not cleaned_id:
@@ -583,10 +723,33 @@ def verify_driver_identity(
         return {
             "driverId": cred.driver_id,
             "loginName": cred.login_name or cred.driver_id,
-            "role": cred.role,
+            "role": "driver",
         }
     except SQLAlchemyError as exc:
         raise DatabaseQueryError(f"Identity verification failed: {exc}") from exc
+
+
+def verify_controller_identity(db: Session, login_name: str) -> dict[str, str] | None:
+    """Look up a Control Centre account by its unique login name."""
+    cleaned_name = login_name.strip()
+    if not cleaned_name:
+        return None
+
+    try:
+        cred = db.scalar(
+            select(ControllerCredential).where(
+                func.lower(ControllerCredential.login_name) == cleaned_name.lower()
+            )
+        )
+        if cred is None:
+            return None
+        return {
+            "controllerId": cred.controller_id,
+            "loginName": cred.login_name or cred.controller_id,
+            "role": "operator",
+        }
+    except SQLAlchemyError as exc:
+        raise DatabaseQueryError(f"Controller identity verification failed: {exc}") from exc
 
 
 def reset_driver_password(
@@ -595,7 +758,7 @@ def reset_driver_password(
     driver_id: str,
     new_password: str,
 ) -> bool:
-    """Update password hash in `driver_credentials` after verifying User Name + Driver ID."""
+    """Reset a driver's password after verifying login name and driver ID."""
     cleaned_name = login_name.strip()
     cleaned_id = driver_id.strip().upper()
     cleaned_pw = new_password.strip()
@@ -617,6 +780,29 @@ def reset_driver_password(
     except SQLAlchemyError as exc:
         db.rollback()
         raise DatabaseQueryError(f"Password reset failed: {exc}") from exc
+
+
+def reset_controller_password(db: Session, login_name: str, new_password: str) -> bool:
+    """Reset a controller password after looking up its unique login name."""
+    cleaned_name = login_name.strip()
+    cleaned_pw = new_password.strip()
+    if not cleaned_name or not cleaned_pw:
+        return False
+
+    try:
+        cred = db.scalar(
+            select(ControllerCredential).where(
+                func.lower(ControllerCredential.login_name) == cleaned_name.lower()
+            )
+        )
+        if cred is None:
+            return False
+        cred.pin_hash = _hash_pin(cleaned_pw)
+        db.commit()
+        return True
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise DatabaseQueryError(f"Controller password reset failed: {exc}") from exc
 
 
 def fetch_driver_responses(db: Session) -> dict[str, dict[str, str | None]]:

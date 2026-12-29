@@ -9,6 +9,8 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from geoalchemy2 import Geometry
@@ -32,10 +34,17 @@ from models.schemas import (
     ZoneDBBase,
 )
 from services.db_service import (
+    _hash_pin,
+    _generate_next_controller_id,
+    _generate_next_driver_id,
+    authenticate_and_store_driver_login,
     build_point_geometry,
     build_point_wkt,
     find_nearest_zones,
     find_zones_within_radius_km,
+    register_user_credential,
+    reset_controller_password,
+    verify_controller_identity,
 )
 
 EXPECTED_TABLES = {
@@ -46,8 +55,133 @@ EXPECTED_TABLES = {
     "drivers",
     "reposition_recommendations",
     "driver_credentials",
+    "controller_credentials",
     "driver_responses",
 }
+
+
+def test_signup_generates_controller_id_and_stores_separate_credential() -> None:
+    db = MagicMock()
+    db.bind = None
+    db.scalar.side_effect = [None, None]
+    db.scalars.return_value.all.return_value = []
+
+    created = register_user_credential(
+        db,
+        login_name="control-user",
+        password="a-strong-password",
+        role="operator",
+    )
+
+    assert created == {
+        "controllerId": "KA-C001",
+        "loginName": "control-user",
+        "role": "operator",
+    }
+    assert db.add.call_args.args[0].controller_id == "KA-C001"
+
+
+def test_signup_generates_driver_id_and_persists_driver_and_credential() -> None:
+    db = MagicMock()
+    db.bind = None
+    db.scalar.side_effect = [None, None, "Z01"]
+    db.scalars.side_effect = [
+        SimpleNamespace(all=lambda: ["KA-D003"]),
+        SimpleNamespace(all=lambda: ["KA-D009"]),
+        SimpleNamespace(all=lambda: ["KA-D006"]),
+    ]
+
+    created = register_user_credential(
+        db,
+        login_name="driver-user",
+        password="a-strong-password",
+    )
+
+    assert created["driverId"] == "KA-D010"
+    driver, credential = [call.args[0] for call in db.add.call_args_list]
+    assert isinstance(driver, db_models.Driver)
+    assert driver.id == "KA-D010"
+    assert isinstance(credential, db_models.DriverCredential)
+    assert credential.driver_id == "KA-D010"
+
+
+def test_driver_id_generation_scans_drivers_credentials_and_responses() -> None:
+    db = MagicMock()
+    db.bind = None
+    results = [
+        ["KA-D008"],
+        ["KA-D015"],
+        ["KA-D011"],
+    ]
+    db.scalars.side_effect = [
+        SimpleNamespace(all=lambda rows=rows: rows)
+        for rows in results
+    ]
+
+    assert _generate_next_driver_id(db) == "KA-D016"
+
+
+def test_controller_id_generation_advances_from_existing_ids() -> None:
+    db = MagicMock()
+    db.bind = None
+    db.scalars.return_value.all.return_value = ["KA-C001", "KA-C014"]
+
+    assert _generate_next_controller_id(db) == "KA-C015"
+
+
+def test_operator_login_uses_separate_controller_credentials() -> None:
+    credential = SimpleNamespace(
+        controller_id="KA-C045",
+        login_name="control-user",
+        pin_hash=_hash_pin("a-strong-password"),
+    )
+    db = MagicMock()
+    db.scalar.return_value = credential
+
+    logged_in = authenticate_and_store_driver_login(
+        db,
+        identifier="control-user",
+        secret="a-strong-password",
+        role="operator",
+    )
+    assert logged_in == {
+        "controllerId": "KA-C045",
+        "loginName": "control-user",
+        "role": "operator",
+    }
+
+    assert authenticate_and_store_driver_login(
+        db,
+        identifier="control-user",
+        secret="wrong-password",
+        role="operator",
+    ) is None
+
+    db.scalar.return_value = None
+    assert authenticate_and_store_driver_login(
+        db,
+        identifier="wrong-user",
+        secret="a-strong-password",
+        role="operator",
+    ) is None
+
+
+def test_controller_recovery_uses_controller_credentials_table() -> None:
+    credential = SimpleNamespace(
+        controller_id="KA-C045",
+        login_name="control-user",
+        pin_hash=_hash_pin("old-password"),
+    )
+    db = MagicMock()
+    db.scalar.return_value = credential
+
+    assert verify_controller_identity(db, "CONTROL-USER") == {
+        "controllerId": "KA-C045",
+        "loginName": "control-user",
+        "role": "operator",
+    }
+    assert reset_controller_password(db, "control-user", "new-password")
+    assert credential.pin_hash == _hash_pin("new-password")
 
 
 class TestDatabaseConfig:
@@ -89,7 +223,7 @@ class TestDatabaseConfig:
 
 
 class TestORMSchemaAndPostGIS:
-    def test_all_six_tables_registered_on_metadata(self) -> None:
+    def test_all_nine_tables_registered_on_metadata(self) -> None:
         assert set(Base.metadata.tables.keys()) == EXPECTED_TABLES
 
     def test_zones_location_column_is_postgis_point_srid_4326(self) -> None:
@@ -125,6 +259,14 @@ class TestORMSchemaAndPostGIS:
         driver_cols = Base.metadata.tables["drivers"].columns
         assert {"id", "current_zone_id", "status", "willing_to_reposition"}.issubset(
             driver_cols.keys()
+        )
+        driver_credential_cols = Base.metadata.tables["driver_credentials"].columns
+        assert {"driver_id", "login_name", "pin_hash"}.issubset(
+            driver_credential_cols.keys()
+        )
+        controller_credential_cols = Base.metadata.tables["controller_credentials"].columns
+        assert {"controller_id", "login_name", "pin_hash"}.issubset(
+            controller_credential_cols.keys()
         )
 
         rec_cols = Base.metadata.tables["reposition_recommendations"].columns

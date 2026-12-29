@@ -26,7 +26,7 @@ export function Events({ events, zoneName, scenario, onJump }) {
     <table><thead><tr><th>Event</th><th>Venue</th><th>Zone</th><th>Time</th><th>Attendance</th><th></th></tr></thead>
       <tbody>{[...events].sort((a, b) => a.start - b.start).map(e => <tr key={e.id}>
         <td>{e.name}</td><td>{e.venue}</td><td>{zoneName(e.zone)}</td><td>{fmt(e.start)} to {fmt(e.end)}</td>
-        <td>{e.attendance.toLocaleString('en-IN')}</td><td><button onClick={() => onJump(e)}>See end-of-event surge</button></td>
+        <td>{e.attendance == null ? 'Not available' : e.attendance.toLocaleString('en-IN')}</td><td><button onClick={() => onJump(e)}>See end-of-event surge</button></td>
       </tr>)}</tbody></table></section>
 }
 

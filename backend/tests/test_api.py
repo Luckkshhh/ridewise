@@ -396,16 +396,14 @@ def test_frontend_compatible_endpoints_and_auth() -> None:
     dash = client.get("/dashboard").json()
     assert "model" in dash
 
-    login_ok = client.post("/login", json={"driverId": "KA-D001", "pin": "1234"})
-    assert login_ok.status_code == 200
-    assert login_ok.json()["driverId"] == "KA-D001"
+    login_no_db = client.post("/login", json={"driverId": "KA-D001", "pin": "1234"})
+    assert login_no_db.status_code == 503
 
-    signup_ok = client.post(
+    signup_no_db = client.post(
         "/signup",
         json={"loginName": "operator1", "password": "secret", "role": "operator"},
     )
-    assert signup_ok.status_code == 200
-    assert signup_ok.json()["role"] == "operator"
+    assert signup_no_db.status_code == 503
 
     fp_verify = client.post(
         "/forgot-password/verify",
@@ -420,9 +418,46 @@ def test_frontend_compatible_endpoints_and_auth() -> None:
     assert fp_reset.status_code == 200
 
     login_bad = client.post("/login", json={"driverId": "KA-D001", "pin": "9999"})
-    assert login_bad.status_code == 401
+    assert login_bad.status_code == 503
 
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert "status" in health.json()
+    assert "ml_model" in health.json()
+
+    patch_no_db = client.patch("/drivers/KA-D001/status", json={"status": "available"})
+    assert patch_no_db.status_code == 503
     assert client.get("/responses").status_code == 200
     resp_post = client.post("/responses/KA-D001", json={"status": "accepted", "to": "Z01"})
     assert resp_post.status_code == 200
     assert resp_post.json() == {"status": "accepted", "to": "Z01"}
+
+
+def test_operator_signup_and_recovery_require_database_generated_account() -> None:
+    signup = client.post(
+        "/signup",
+        json={"loginName": "operator2", "password": "secret", "role": "operator"},
+    )
+    assert signup.status_code == 503
+
+    login = client.post(
+        "/login",
+        json={"loginName": "operator2", "password": "secret", "role": "operator"},
+    )
+    assert login.status_code == 503
+
+    verify = client.post(
+        "/forgot-password/verify",
+        json={"loginName": "operator2", "role": "operator"},
+    )
+    assert verify.status_code == 503
+
+    reset = client.post(
+        "/forgot-password/reset",
+        json={
+            "loginName": "operator2",
+            "newPassword": "new-secret",
+            "role": "operator",
+        },
+    )
+    assert reset.status_code == 503

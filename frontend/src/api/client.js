@@ -12,11 +12,25 @@ export const getZones = async () => BASE ? get('/zones') : mock.zones
 export const getEvents = async () => BASE ? get('/events') : mock.events
 export const getDrivers = async () => BASE ? get('/drivers') : mock.drivers
 export const getDashboard = async () => BASE ? get('/dashboard') : { model: 'Mock data (no model connected)' }
+function nextLocalAccountId(prefix, ids) {
+  const existing = new Set(ids.filter(Boolean).map(id => id.toUpperCase()))
+  const pattern = new RegExp(`^${prefix}(\\d+)$`)
+  const max = [...existing].reduce((n, id) => Math.max(n, Number(pattern.exec(id)?.[1] || 0)), 0)
+  let next = max + 1
+  while (existing.has(`${prefix}${String(next).padStart(3, '0')}`)) next++
+  return `${prefix}${String(next).padStart(3, '0')}`
+}
+
 export async function login(loginName, password, role = 'driver') {
   if (!BASE) {
     const accounts = (() => { try { return JSON.parse(localStorage.getItem('rw_accounts')) || {} } catch { return {} } })()
     const key = `${role}:${loginName.trim().toLowerCase()}`
-    if (accounts[key] && accounts[key].password === password) return { driverId: accounts[key].driverId, loginName, role }
+    if (accounts[key] && accounts[key].password === password) {
+      const account = accounts[key]
+      return role === 'operator'
+        ? { controllerId: account.controllerId || account.driverId, loginName: account.loginName || loginName, role }
+        : { driverId: account.driverId, loginName: account.loginName || loginName, role }
+    }
     if (role === 'driver' && mock.drivers.some(d => d.id === loginName.trim().toUpperCase()) && password === '1234') {
       return { driverId: loginName.trim().toUpperCase(), loginName, role }
     }
@@ -25,7 +39,7 @@ export async function login(loginName, password, role = 'driver') {
   const res = await fetch(`${BASE}/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ loginName, driverId: loginName, password, pin: password, role }),
+    body: JSON.stringify({ loginName, password, pin: password, role }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -33,20 +47,28 @@ export async function login(loginName, password, role = 'driver') {
   }
   return res.json()
 }
-export async function signup(loginName, password, role = 'driver', driverId = '') {
+export async function signup(loginName, password, role = 'driver') {
   if (!BASE) {
     const accounts = (() => { try { return JSON.parse(localStorage.getItem('rw_accounts')) || {} } catch { return {} } })()
     const key = `${role}:${loginName.trim().toLowerCase()}`
     if (accounts[key]) throw new Error(`Login name '${loginName}' is already registered`)
-    const id = (driverId || (role === 'operator' ? `OP-${loginName}` : loginName)).trim().toUpperCase()
-    accounts[key] = { driverId: id, loginName: loginName.trim(), password, role }
+    const storedIds = Object.values(accounts).map(account => role === 'operator'
+      ? account.controllerId || (account.role === 'operator' ? account.driverId : null)
+      : account.driverId)
+    const id = nextLocalAccountId(role === 'operator' ? 'KA-C' : 'KA-D',
+      role === 'operator' ? storedIds : [...mock.drivers.map(driver => driver.id), ...storedIds])
+    accounts[key] = role === 'operator'
+      ? { controllerId: id, loginName: loginName.trim(), password, role }
+      : { driverId: id, loginName: loginName.trim(), password, role }
     try { localStorage.setItem('rw_accounts', JSON.stringify(accounts)) } catch {}
-    return { driverId: id, loginName: loginName.trim(), role }
+    return role === 'operator'
+      ? { controllerId: id, loginName: loginName.trim(), role }
+      : { driverId: id, loginName: loginName.trim(), role }
   }
   const res = await fetch(`${BASE}/signup`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ loginName, password, role, driverId: driverId || undefined }),
+    body: JSON.stringify({ loginName, password, role }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -54,8 +76,14 @@ export async function signup(loginName, password, role = 'driver', driverId = ''
   }
   return res.json()
 }
-export async function verifyForgotPassword(loginName, driverId) {
+export async function verifyForgotPassword(loginName, driverId = '', role = 'driver') {
   if (!BASE) {
+    if (role === 'operator') {
+      const accounts = (() => { try { return JSON.parse(localStorage.getItem('rw_accounts')) || {} } catch { return {} } })()
+      const account = accounts[`operator:${loginName.trim().toLowerCase()}`]
+      if (account) return { controllerId: account.controllerId || account.driverId, loginName: account.loginName || loginName.trim(), role }
+      throw new Error('User Name does not match a controller account')
+    }
     const id = driverId.trim().toUpperCase()
     if (mock.drivers.some(d => d.id === id)) return { driverId: id, loginName: loginName.trim(), role: 'driver' }
     throw new Error('User Name and Driver ID do not match any account')
@@ -63,32 +91,35 @@ export async function verifyForgotPassword(loginName, driverId) {
   const res = await fetch(`${BASE}/forgot-password/verify`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ loginName, driverId }),
+    body: JSON.stringify({ loginName, driverId: role === 'driver' ? driverId : undefined, role }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
-    throw new Error(err.detail || 'User Name and Driver ID do not match any account')
+    throw new Error(err.detail || (role === 'operator'
+      ? 'User Name does not match a controller account'
+      : 'User Name and Driver ID do not match any account'))
   }
   return res.json()
 }
-export async function resetPassword(loginName, driverId, newPassword) {
+export async function resetPassword(loginName, driverId, newPassword, role = 'driver') {
   if (!BASE) {
     const accounts = (() => { try { return JSON.parse(localStorage.getItem('rw_accounts')) || {} } catch { return {} } })()
-    const key = `driver:${loginName.trim().toLowerCase()}`
-    if (accounts[key]) {
-      accounts[key].password = newPassword
-      try { localStorage.setItem('rw_accounts', JSON.stringify(accounts)) } catch {}
-    }
+    const key = `${role}:${loginName.trim().toLowerCase()}`
+    if (role === 'operator' && !accounts[key]) throw new Error('User Name does not match a controller account')
+    if (accounts[key]) accounts[key].password = newPassword
+    try { localStorage.setItem('rw_accounts', JSON.stringify(accounts)) } catch {}
     return { status: 'ok', message: 'Password updated successfully' }
   }
   const res = await fetch(`${BASE}/forgot-password/reset`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ loginName, driverId, newPassword }),
+    body: JSON.stringify({ loginName, driverId: role === 'driver' ? driverId : undefined, newPassword, role }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
-    throw new Error(err.detail || 'Password reset failed')
+    throw new Error(err.detail || (role === 'operator'
+      ? 'User Name does not match a controller account'
+      : 'Password reset failed'))
   }
   return res.json()
 }

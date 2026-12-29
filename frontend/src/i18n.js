@@ -51,3 +51,48 @@ const X3 = {
   ml: ['സൈൻ ഇൻ', 'ഡ്രൈവർ ഐഡി', 'പിൻ', 'സൈൻ ഇൻ', 'ഡ്രൈവർ ഐഡിയോ പിന്നോ തെറ്റാണ്. വീണ്ടും ശ്രമിക്കുക.', 'ലോഗ് ഔട്ട്'],
 }
 for (const l in T) K3.forEach((k, i) => { T[l][k] = X3[l][i] })
+const LOCATION = {
+  en: {
+    nearbyZones: 'Nearby zones', locationPrompt: 'Allow location access in your browser to compare nearby zones.',
+    locationDenied: 'Location access was denied. Allow it in your browser settings, then try again.',
+    locationFailure: 'Could not get your location. Check your device settings and try again.',
+    locationUnsupported: 'Location access is not available in this browser.', tryAgain: 'Try again',
+    requests30: 'requests / 30 min', freeDrivers: 'free drivers',
+  },
+  kn: {
+    nearbyZones: 'ಹತ್ತಿರದ ವಲಯಗಳು', locationPrompt: 'ಹತ್ತಿರದ ವಲಯಗಳನ್ನು ಹೋಲಿಸಲು ಬ್ರೌಸರ್‌ನಲ್ಲಿ ಸ್ಥಳ ಪ್ರವೇಶಕ್ಕೆ ಅನುಮತಿ ನೀಡಿ.',
+    locationDenied: 'ಸ್ಥಳ ಪ್ರವೇಶ ನಿರಾಕರಿಸಲಾಗಿದೆ. ಬ್ರೌಸರ್ ಸೆಟ್ಟಿಂಗ್‌ಗಳಲ್ಲಿ ಅನುಮತಿಸಿ, ನಂತರ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.',
+    locationFailure: 'ನಿಮ್ಮ ಸ್ಥಳ ಪಡೆಯಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ಸಾಧನದ ಸ್ಥಳ ಸೆಟ್ಟಿಂಗ್‌ಗಳನ್ನು ಪರಿಶೀಲಿಸಿ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.',
+    locationUnsupported: 'ಈ ಬ್ರೌಸರ್‌ನಲ್ಲಿ ಸ್ಥಳ ಪ್ರವೇಶ ಲಭ್ಯವಿಲ್ಲ.', tryAgain: 'ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ',
+    requests30: '30 ನಿಮಿಷದ ವಿನಂತಿಗಳು', freeDrivers: 'ಲಭ್ಯ ಚಾಲಕರು',
+  },
+  hi: {
+    nearbyZones: 'आस-पास के ज़ोन', locationPrompt: 'आस-पास के ज़ोन की तुलना करने के लिए ब्राउज़र में लोकेशन की अनुमति दें।',
+    locationDenied: 'लोकेशन की अनुमति नहीं मिली। ब्राउज़र सेटिंग्स में अनुमति देकर फिर कोशिश करें।',
+    locationFailure: 'आपकी लोकेशन नहीं मिल सकी। डिवाइस सेटिंग्स जाँचकर फिर कोशिश करें।',
+    locationUnsupported: 'इस ब्राउज़र में लोकेशन उपलब्ध नहीं है।', tryAgain: 'फिर कोशिश करें',
+    requests30: '30 मिनट के अनुरोध', freeDrivers: 'उपलब्ध ड्राइवर',
+  },
+  ta: {
+    nearbyZones: 'அருகிலுள்ள மண்டலங்கள்', locationPrompt: 'அருகிலுள்ள மண்டலங்களை ஒப்பிட உலாவியில் இருப்பிட அனுமதியை வழங்கவும்.',
+    locationDenied: 'இருப்பிட அனுமதி மறுக்கப்பட்டது. உலாவி அமைப்புகளில் அனுமதித்து மீண்டும் முயற்சிக்கவும்.',
+    locationFailure: 'உங்கள் இருப்பிடத்தைப் பெற முடியவில்லை. சாதன அமைப்புகளைச் சரிபார்த்து மீண்டும் முயற்சிக்கவும்.',
+    locationUnsupported: 'இந்த உலாவியில் இருப்பிட வசதி இல்லை.', tryAgain: 'மீண்டும் முயற்சிக்கவும்',
+    requests30: '30 நிமிட கோரிக்கைகள்', freeDrivers: 'கிடைக்கும் ஓட்டுநர்கள்',
+  },
+  te: {
+    nearbyZones: 'సమీప జోన్లు', locationPrompt: 'సమీప జోన్లను పోల్చడానికి బ్రౌజర్‌లో లొకేషన్ అనుమతించండి.',
+    locationDenied: 'లొకేషన్ అనుమతి నిరాకరించబడింది. బ్రౌజర్ సెట్టింగుల్లో అనుమతించి మళ్లీ ప్రయత్నించండి.',
+    locationFailure: 'మీ లొకేషన్ పొందలేకపోయాం. పరికర సెట్టింగులు తనిఖీ చేసి మళ్లీ ప్రయత్నించండి.',
+    locationUnsupported: 'ఈ బ్రౌజర్‌లో లొకేషన్ అందుబాటులో లేదు.', tryAgain: 'మళ్లీ ప్రయత్నించండి',
+    requests30: '30 నిమిషాల అభ్యర్థనలు', freeDrivers: 'అందుబాటులో ఉన్న డ్రైవర్లు',
+  },
+  ml: {
+    nearbyZones: 'അടുത്തുള്ള മേഖലകൾ', locationPrompt: 'അടുത്തുള്ള മേഖലകളെ താരതമ്യം ചെയ്യാൻ ബ്രൗസറിൽ ലൊക്കേഷൻ അനുമതി നൽകുക.',
+    locationDenied: 'ലൊക്കേഷൻ അനുമതി നിരസിച്ചു. ബ്രൗസർ ക്രമീകരണങ്ങളിൽ അനുമതി നൽകി വീണ്ടും ശ്രമിക്കുക.',
+    locationFailure: 'നിങ്ങളുടെ ലൊക്കേഷൻ ലഭ്യമല്ല. ഉപകരണ ക്രമീകരണങ്ങൾ പരിശോധിച്ച് വീണ്ടും ശ്രമിക്കുക.',
+    locationUnsupported: 'ഈ ബ്രൗസറിൽ ലൊക്കേഷൻ ലഭ്യമല്ല.', tryAgain: 'വീണ്ടും ശ്രമിക്കുക',
+    requests30: '30 മിനിറ്റിലെ അഭ്യർത്ഥനകൾ', freeDrivers: 'ലഭ്യമായ ഡ്രൈവർമാർ',
+  },
+}
+for (const [l, strings] of Object.entries(LOCATION)) Object.assign(T[l], strings)

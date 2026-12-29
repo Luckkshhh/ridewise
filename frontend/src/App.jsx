@@ -33,7 +33,9 @@ export default function App() {
   const [declined, setDeclined] = useState([])
   const [driverId, setDriverId] = useState(null)
   const [session, setSession] = useState(() => { try { return sessionStorage.getItem('rw_driver') } catch { return null } })
+  const [driverName, setDriverName] = useState(() => { try { return sessionStorage.getItem('rw_driver_login_name') } catch { return null } })
   const [centreSession, setCentreSession] = useState(() => { try { return sessionStorage.getItem('rw_centre') } catch { return null } })
+  const [centreId, setCentreId] = useState(() => { try { return sessionStorage.getItem('rw_centre_id') } catch { return null } })
   const [serverResp, setServerResp] = useState({})
   const [completed, setCompleted] = useState([])
   const [selMove, setSelMove] = useState(null)
@@ -89,7 +91,8 @@ export default function App() {
     ['Surplus zones', names('surplus'), 'surplus'],
   ]
   const driverIds = drivers.filter(d => d.status === 'available' || d.status === 'repositioning').map(d => d.id)
-  const meId = driverId || session || data.moves.find(m => driverIds.includes(m.driverId))?.driverId || driverIds[0], me = drivers.find(d => d.id === meId)
+  const meId = ui === 'driver' ? (session || driverId) : (driverId || session || data.moves.find(m => driverIds.includes(m.driverId))?.driverId || driverIds[0])
+  const me = drivers.find(d => d.id === meId)
   const sd = data.sim, p = { ...defaultProfile(meId || ''), ...(base.drivers.find(d => d.id === meId)?.profile ?? {}), ...profiles[meId] }
   const r = !me ? null : evaluate({ driver: me, profile: p, stats, trend: data[sd.scenario].trend, hour: sd.hour,
     exclude: rejected.filter(x => x.startsWith(meId + ':')).map(x => x.split(':')[1]) })
@@ -114,24 +117,48 @@ export default function App() {
     onAccept: m => approve([m]), onReject: m => isLive ? send([m], 'declined') : setDeclined(d => [...d, m.driverId]), before, after, moves: data.moves, status: respond, zoneName, drivers: base.drivers, afterDrivers, sim: sd, at: data.at, live: isLive,
     selZone: selected, setSelZone: id => setSelected(s => s === id ? null : id), selMove, setSelMove: id => setSelMove(s => s === id ? null : id) }
   const signIn = (name, pw, role = 'driver') => api.login(name, pw, role).then(r => {
-    if (role === 'operator') { try { sessionStorage.setItem('rw_centre', r.loginName || r.driverId) } catch {} setCentreSession(r.loginName || r.driverId); return }
-    try { sessionStorage.setItem('rw_driver', r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId)
+    if (role === 'operator') {
+      const centreName = r.loginName || r.controllerId
+      try {
+        sessionStorage.setItem('rw_centre', centreName)
+        if (r.controllerId) sessionStorage.setItem('rw_centre_id', r.controllerId)
+        else sessionStorage.removeItem('rw_centre_id')
+      } catch {}
+      setCentreSession(centreName); setCentreId(r.controllerId || null); return
+    }
+    const display = r.loginName?.trim()
+    if (!display) throw new Error('Your account is missing a user name. Please contact support.')
+    try { sessionStorage.setItem('rw_driver', r.driverId); sessionStorage.setItem('rw_driver_login_name', display); sessionStorage.removeItem('rw_driver_name') } catch {}
+    setDriverId(r.driverId); setSession(r.driverId); setDriverName(display)
   })
-  const signUp = (name, pw, role = 'driver', dId = '') => api.signup(name, pw, role, dId).then(r => {
-    if (role === 'operator') { try { sessionStorage.setItem('rw_centre', r.loginName || r.driverId) } catch {} setCentreSession(r.loginName || r.driverId); return }
-    try { sessionStorage.setItem('rw_driver', r.driverId) } catch {} setDriverId(r.driverId); setSession(r.driverId)
+  const signUp = (name, pw, role = 'driver') => api.signup(name, pw, role).then(r => {
+    if (role === 'operator') {
+      const centreName = r.loginName || r.controllerId
+      try {
+        sessionStorage.setItem('rw_centre', centreName)
+        if (r.controllerId) sessionStorage.setItem('rw_centre_id', r.controllerId)
+        else sessionStorage.removeItem('rw_centre_id')
+      } catch {}
+      setCentreSession(centreName); setCentreId(r.controllerId || null); return
+    }
+    const display = r.loginName?.trim()
+    if (!display) throw new Error('Your account is missing a user name. Please contact support.')
+    try { sessionStorage.setItem('rw_driver', r.driverId); sessionStorage.setItem('rw_driver_login_name', display); sessionStorage.removeItem('rw_driver_name') } catch {}
+    setDriverId(r.driverId); setSession(r.driverId); setDriverName(display)
   })
-  if (ui === 'driver' && !session) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} role="driver" onSignIn={signIn} onSignUp={signUp} />
+  if (ui === 'driver' && (!session || !driverName)) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} role="driver" onSignIn={signIn} onSignUp={signUp} />
   if (ui === 'centre' && !centreSession) return <SignIn lang={lang} setLang={chooseLang} hint={data.moves[0]?.driverId ?? 'KA-D101'} role="operator" onSignIn={signIn} onSignUp={signUp} />
-  if (ui === 'driver') return <DriverApp lang={lang} setLang={chooseLang} c={{ me: me ?? drivers[0], orig: base.drivers.find(d => d.id === meId) ?? base.drivers[0], mv, status: mv ? respond(meId) : 'none',
+  if (ui === 'driver') return <DriverApp lang={lang} setLang={chooseLang} c={{ me: me ?? drivers[0], orig: base.drivers.find(d => d.id === meId) ?? base.drivers[0], mv, status: mv ? respond(meId) : 'none', loginName: driverName,
     stats: before, trend: data[sd.scenario].trend, sim: sd, driverIds, moveIds: data.moves.map(m => m.driverId), setDriverId, zones: base.zones, live: isLive,
     onAccept: () => approve([{ driverId: meId, to: mv.to }]), onDecline: () => isLive ? send([{ driverId: meId, to: mv.to }], 'declined') : setDeclined(d => [...d, meId]),
-    onLogout: () => { try { sessionStorage.removeItem('rw_driver') } catch {} setSession(null); setDriverId(null) },
+    onLogout: () => { try { sessionStorage.removeItem('rw_driver'); sessionStorage.removeItem('rw_driver_name'); sessionStorage.removeItem('rw_driver_login_name') } catch {} setSession(null); setDriverId(null); setDriverName(null) },
     onArrive: () => isLive ? send([{ driverId: meId, to: mv.to }], 'completed') : setCompleted(c => [...c, meId]),
     onUndo: () => isLive ? send([{ driverId: meId, to: mv?.to }], 'pending') : (setApproved(a => { const n = { ...a }; delete n[meId]; return n }), setDeclined(d => d.filter(x => x !== meId)), setCompleted(c => c.filter(x => x !== meId))) }} />
   return <div className="app">
     <nav><h1 className="brand"><i className="logo">R</i>RideWise</h1>{Object.entries(GROUPS).map(([g, ps]) => <div key={g} className="group"><span>{tc(g)}</span>{ps.map(q => <button key={q} className={q === page ? 'on' : ''} onClick={() => setPage(q)}>{tc('p:' + q)}</button>)}</div>)}
-      <a className="switch" href="#driver">{tc('openDriver')}</a><a className="switch" href="#">{tc('allInterfaces')}</a><button type="button" className="switch" onClick={() => { try { sessionStorage.removeItem('rw_centre') } catch {} setCentreSession(null) }}>Log out ({centreSession})</button><small>{tc('support')} {base.info.model}</small></nav>
+      <a className="switch" href="#driver">{tc('openDriver')}</a><a className="switch" href="#">{tc('allInterfaces')}</a>
+      {centreId && <small>Controller ID: {centreId}</small>}
+      <button type="button" className="switch" onClick={() => { try { sessionStorage.removeItem('rw_centre'); sessionStorage.removeItem('rw_centre_id') } catch {} setCentreSession(null); setCentreId(null) }}>Log out ({centreSession})</button><small>{tc('support')} {base.info.model}</small></nav>
     <main>
       <div className="page-head"><h1>{page === 'Command Centre' ? tc('tCommand') : tc('p:' + page)}</h1>{(page === 'Command Centre' || ccLang === 'en') && <p>{page === 'Command Centre' ? tc('subCommand') : SUB[page]}</p>}</div>
       <header className="panel toolbar controls"><span className={`badge ${isLive ? 'high' : 'medium'}`}>{isLive ? tc('liveApi') : tc('simulated')}</span>

@@ -258,30 +258,32 @@ class SignupRequest(BaseModel):
     loginName: str = Field(..., min_length=1, max_length=100)
     password: str = Field(..., min_length=1, max_length=128)
     role: Literal["driver", "operator"] = "driver"
-    driverId: str | None = Field(default=None, max_length=32)
 
 
 class LoginResponse(BaseModel):
     """Sign-in / sign-up response expected by the frontend."""
 
-    driverId: str
+    driverId: str | None = None
+    controllerId: str | None = None
     loginName: str | None = None
     role: str = "driver"
 
 
 class ForgotPasswordVerifyRequest(BaseModel):
-    """Step 1: Verify User Name + Driver ID before allowing password reset."""
+    """Step 1: Verify a login identity before allowing password reset."""
 
     loginName: str = Field(..., min_length=1, max_length=100)
-    driverId: str = Field(..., min_length=1, max_length=32)
+    driverId: str | None = Field(default=None, max_length=32)
+    role: Literal["driver", "operator"] = "driver"
 
 
 class ForgotPasswordResetRequest(BaseModel):
-    """Step 2: Reset password after User Name + Driver ID verification."""
+    """Step 2: Reset password after verifying the account identity."""
 
     loginName: str = Field(..., min_length=1, max_length=100)
-    driverId: str = Field(..., min_length=1, max_length=32)
+    driverId: str | None = Field(default=None, max_length=32)
     newPassword: str = Field(..., min_length=1, max_length=128)
+    role: Literal["driver", "operator"] = "driver"
 
 
 class DriverOfferResponsePayload(BaseModel):
@@ -289,6 +291,14 @@ class DriverOfferResponsePayload(BaseModel):
 
     status: Literal["accepted", "declined", "completed", "pending"]
     to: str | None = None
+
+
+class DriverStatusUpdatePayload(BaseModel):
+    """Payload for PATCH /drivers/{driver_id}/status."""
+
+    status: str | None = None
+    willing_to_reposition: bool | None = None
+    current_zone: str | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -42,24 +42,26 @@ export default function FleetMap({ stats, moves, drivers, traffic, selZone, selM
       {stats.map(z => <Polygon key={z.id} positions={zonePolygon(z)} eventHandlers={{ click: () => onZone(z.id) }}
         pathOptions={{ color: STATUS[z.status], weight: active(z) ? 4 : 2, fillColor: on.demand ? '#2F6BDB' : STATUS[z.status],
           fillOpacity: on.demand ? 0.08 + 0.5 * z.demand / maxD : active(z) ? 0.3 : 0.18 }}>
-        <Tooltip permanent direction="center" className="zlabel">{short(zn(z))}<small>{lbl(z)}</small></Tooltip></Polygon>)}
-      {on.drivers && [['available', '#2E9E6B'], ['on trip', '#7C8AA3']].flatMap(([st, col]) => cluster(drivers.filter(d => d.status === st), zoom).map((c, i) =>
-        <CircleMarker key={st + i + c.n} center={[c.lat, c.lng]} radius={c.n === 1 ? 5 : 8 + Math.min(14, Math.sqrt(c.n) * 2.2)} pathOptions={{ color: '#fff', weight: 1.5, fillColor: col, fillOpacity: 0.92 }}>
-          {c.n > 1 ? <Tooltip permanent direction="center" className="cnum">{c.n}</Tooltip> : <Tooltip>{c.id}</Tooltip>}</CircleMarker>))}
+        <Tooltip direction="center" className="zlabel">{short(zn(z))}<small>{lbl(z)}</small></Tooltip></Polygon>)}
+      {on.drivers && [['available', '#166534'], ['on trip', '#334155']].flatMap(([st, col]) => cluster(drivers.filter(d => d.status === st), zoom).map((c, i) =>
+        <CircleMarker key={st + i + c.n} center={[c.lat, c.lng]} radius={6} pathOptions={{ color: '#fff', weight: 1.5, fillColor: col, fillOpacity: 0.92 }}>
+          <Tooltip direction="top" className="zlabel">
+            {st === 'available' ? 'Available drivers' : 'Busy drivers'}
+          </Tooltip></CircleMarker>))}
       {on.routes && flows.filter(f => byId[f.from] && byId[f.to]).map(f => { const a = byId[f.from], b = byId[f.to]
         return <span key={f.from + f.to}><Polyline positions={[[a.lat, a.lng], [b.lat, b.lng]]} pathOptions={{ color: ROUTE, weight: 2 + Math.min(8, f.n / 2), opacity: sm ? 0.25 : 0.8, dashArray: '8 6' }}>
           <Tooltip sticky>{tc('mapFlow', { n: f.n, a: short(zn(a)), b: short(zn(b)), km: (f.km / f.n).toFixed(1) })}</Tooltip></Polyline>
-          <CircleMarker center={[b.lat, b.lng]} radius={5} interactive={false} pathOptions={{ color: ROUTE, fillColor: ROUTE, fillOpacity: 1, opacity: sm ? 0.25 : 1 }} /></span> })}
-      {HOTSPOTS.map(h => <CircleMarker key={h.name + (zoom >= 13)} center={[h.lat, h.lng]} radius={spot?.name === h.name ? 9 : 5} eventHandlers={{ click: () => setSpot(h) }} pathOptions={{ color: '#12254A', weight: 2, fillColor: '#fff', fillOpacity: 1 }}>
-        <Tooltip permanent={zoom >= 13} direction="top">{h.name}</Tooltip></CircleMarker>)}
+          <CircleMarker center={[b.lat, b.lng]} radius={6} interactive={false} pathOptions={{ color: ROUTE, fillColor: ROUTE, fillOpacity: 1, opacity: sm ? 0.25 : 1 }} /></span> })}
+      {HOTSPOTS.map(h => <CircleMarker key={h.name + (zoom >= 13)} center={[h.lat, h.lng]} radius={6} eventHandlers={{ click: () => setSpot(h) }} pathOptions={{ color: '#12254A', weight: 2, fillColor: '#fff', fillOpacity: 1 }}>
+        <Tooltip direction="top">{h.name}</Tooltip></CircleMarker>)}
       {sm && byId[sm.to] && <><Polyline positions={[[sm.lat, sm.lng], [byId[sm.to].lat, byId[sm.to].lng]]} pathOptions={{ color: '#12254A', weight: 5 }}>
         <Tooltip sticky>{tc('mapRoute', { id: sm.driverId, km: sm.km, m: sm.travelMin })}</Tooltip></Polyline>
-        <CircleMarker center={[sm.lat, sm.lng]} radius={8} pathOptions={{ color: '#fff', weight: 2, fillColor: '#12254A', fillOpacity: 1 }} /></>}
+        <CircleMarker center={[sm.lat, sm.lng]} radius={6} pathOptions={{ color: '#fff', weight: 2, fillColor: '#12254A', fillOpacity: 1 }} /></>}
     </MapContainer>
     {spot && <p className="notice" role="status"><b>{spot.name}</b>: {freeNear(spot, drivers)} {hs(lang, 'free')}. {hs(lang, 'zoneOnly')} ({short(zn(sz))}): {req30(sz)} {hs(lang, 'req')}, {moves.filter(m => m.to === sz.id).length} {hs(lang, 'inbound')}.</p>}
     <div className="legend">
       {[['shortage', 'gShort'], ['surplus', 'gSurplus'], ['balanced', 'gBalanced']].map(([k, l]) => <span key={k}><i style={{ background: STATUS[k] }} />{tc(l)}</span>)}
-      {on.drivers && <><span><i style={{ background: '#2E9E6B' }} />{tc('gAvail')}</span><span><i style={{ background: '#7C8AA3' }} />{tc('gBusy')}</span></>}
+      {on.drivers && <><span><i style={{ background: '#166534' }} />{tc('gAvail')}</span><span><i style={{ background: '#334155' }} />{tc('gBusy')}</span></>}
       {on.routes && <span><i style={{ background: ROUTE }} />{tc('gRoute')}</span>}{on.demand && <span><i style={{ background: '#2F6BDB' }} />{tc('gDemand')}</span>}
       {on.traffic && hasTraffic && <span><i style={{ background: 'linear-gradient(90deg,#2E9E6B,#E3A33B,#D95C5C)' }} />{tc('gTraffic')}</span>}</div>
   </section>

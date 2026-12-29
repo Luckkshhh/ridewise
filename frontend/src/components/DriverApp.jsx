@@ -1,15 +1,15 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { MapContainer, TileLayer, Polygon, Polyline, CircleMarker, Tooltip } from 'react-leaflet'
 import { verifyForgotPassword, resetPassword } from '../api/client'
 import { LANGS, makeT, zoneLabel } from '../i18n'
-import { level } from '../logic'
+import { level, km, req30 } from '../logic'
 import { demandIn } from '../profit'
-import { req30 } from '../logic'
 import { spotFor, navUrl, hs } from '../hotspots'
 import { zonePolygon, ROUTE } from './ZoneMap'
 const NAMES = ['Ravi', 'Suresh', 'Manjunath', 'Kiran', 'Prakash', 'Mahesh', 'Anil', 'Naveen']
 const LV = { low: '#9AA7B8', mod: '#E3A33B', high: '#2E9E6B' }
 const TABS = [['home', 'tHome'], ['map', 'tMap'], ['profile', 'tProfile']]
+const LOCATION_OPTIONS = { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
 
 function PasswordInput({ id, label, value, onChange, autoComplete, minLength, placeholder }) {
   const [visible, setVisible] = useState(false)
@@ -83,8 +83,8 @@ export function SignIn({ lang, setLang, hint, role = 'driver', onSignIn, onSignU
     setErr('')
     setMsg('')
     setBusy(true)
-    verifyForgotPassword(loginName.trim(), resetDriverId.trim())
-      .then(() => { setVerified(true); setMsg('Driver verified. Enter your new password.') })
+    verifyForgotPassword(loginName.trim(), role === 'operator' ? '' : resetDriverId.trim(), role)
+      .then(() => { setVerified(true); setMsg('Account verified. Enter your new password.') })
       .catch(ex => setErr(ex?.message || 'Verification failed'))
       .finally(() => setBusy(false))
   }
@@ -98,7 +98,7 @@ export function SignIn({ lang, setLang, hint, role = 'driver', onSignIn, onSignU
       return
     }
     setBusy(true)
-    resetPassword(loginName.trim(), resetDriverId.trim(), newPassword.trim())
+    resetPassword(loginName.trim(), role === 'operator' ? '' : resetDriverId.trim(), newPassword.trim(), role)
       .then(() => {
         switchMode('signin')
         setMsg('Password updated. You can now sign in.')
@@ -140,9 +140,9 @@ export function SignIn({ lang, setLang, hint, role = 'driver', onSignIn, onSignU
       {isForgot && !verified && (
         <form onSubmit={submitVerify} className="signin">
           <label>User Name<input type="text" value={loginName} onChange={e => setLoginName(e.target.value)} autoComplete="username" placeholder="Enter your user name" required /></label>
-          <label>Driver ID<input type="text" value={resetDriverId} onChange={e => setResetDriverId(e.target.value)} autoCapitalize="characters" placeholder={hint} required /></label>
+          {role === 'driver' && <label>Driver ID<input type="text" value={resetDriverId} onChange={e => setResetDriverId(e.target.value)} autoCapitalize="characters" placeholder={hint} required /></label>}
           {err && <p className="notice bad" role="alert">{err}</p>}
-          <button className="primary lg" disabled={busy}>Verify Driver ID</button>
+          <button className="primary lg" disabled={busy}>{role === 'operator' ? 'Verify User Name' : 'Verify Driver ID and User Name'}</button>
           <button type="button" className="lg" onClick={() => switchMode('signin')}>Back to Sign in</button>
         </form>
       )}
@@ -163,10 +163,39 @@ export function SignIn({ lang, setLang, hint, role = 'driver', onSignIn, onSignU
 }
 export default function DriverApp({ lang, setLang, c }) {
   const [tab, setTab] = useState('home'), [online, setOnline] = useState(c.orig.status !== 'offline')
-  const t = makeT(lang), { me, orig, mv, status, stats, trend, sim, driverIds, moveIds, setDriverId, zones, live } = c
+  const [location, setLocation] = useState(null), [locationState, setLocationState] = useState('loading')
+  const updateLocation = useCallback(({ coords }) => {
+    setLocation({ lat: coords.latitude, lng: coords.longitude })
+    setLocationState('ready')
+  }, [])
+  const handleLocationError = useCallback(error => {
+    setLocationState(error.code === 1 ? 'denied' : 'error')
+  }, [])
+  const requestLocation = useCallback(() => {
+    if (!navigator.geolocation) {
+      setLocationState('unsupported')
+      return
+    }
+    setLocationState('loading')
+    navigator.geolocation.getCurrentPosition(updateLocation, handleLocationError, LOCATION_OPTIONS)
+  }, [updateLocation, handleLocationError])
+  useEffect(() => {
+    if (!navigator.geolocation) {
+      setLocationState('unsupported')
+      return
+    }
+    setLocationState('loading')
+    const watchId = navigator.geolocation.watchPosition(updateLocation, handleLocationError, LOCATION_OPTIONS)
+    return () => navigator.geolocation.clearWatch(watchId)
+  }, [updateLocation, handleLocationError])
+  const t = makeT(lang), { me, orig, mv, status, stats, trend, sim, driverIds, moveIds, setDriverId, zones, live, loginName } = c
   const zl = z => zoneLabel(lang, z), here = stats.find(z => z.id === orig.zone), dest = mv && zones.find(z => z.id === mv.to)
+  const nearbyZones = location
+    ? stats.map(z => ({ ...z, distanceKm: km(location, z) })).sort((a, b) => a.distanceKm - b.distanceKm).slice(0, 3)
+    : []
+  const currentZone = nearbyZones[0] ?? here
   const lv = (z, h) => level(demandIn(trend, z.id, sim.hour + h, z.demand), z.available)
-  const mins = mv ? (mv.travelMin ?? Math.round(mv.km / 22 * 60)) : 0, name = NAMES[[...me.id].reduce((a, ch) => a + ch.charCodeAt(0), 0) % NAMES.length]
+  const mins = mv ? (mv.travelMin ?? Math.round(mv.km / 22 * 60)) : 0, name = loginName?.trim() || t('driver')
   const spot = dest && spotFor(dest.id, stats, orig), dz = dest && stats.find(z => z.id === dest.id)
   const rec = !online ? <p>{t('offMsg')}</p> : mv ? <>
     <p className="muted">{hs(lang, 'spot')}</p><h2 className="big">{t('moveTo', { z: spot?.name ?? zl(dest) })}</h2>
@@ -177,21 +206,33 @@ export default function DriverApp({ lang, setLang, c }) {
     {status === 'declined' && <button className="lg" onClick={c.onUndo}>{t('undo')}</button>}
     {status === 'completed' && <p className="pos">{t('doneMsg', { z: spot?.name ?? zl(dest) })}</p>}
   </> : <><h2 className="big">{t('stay')}</h2><p>{t('stayWhy')}</p></>
+  const nearby = <section className="panel nearby-zones">
+    <h3>{t('nearbyZones')}</h3>
+    {locationState === 'loading' && <p className="muted">{t('locationPrompt')}</p>}
+    {locationState === 'denied' && <><p className="muted">{t('locationDenied')}</p><button className="lg" onClick={requestLocation}>{t('tryAgain')}</button></>}
+    {locationState === 'error' && <><p className="muted">{t('locationFailure')}</p><button className="lg" onClick={requestLocation}>{t('tryAgain')}</button></>}
+    {locationState === 'unsupported' && <p className="muted">{t('locationUnsupported')}</p>}
+    {locationState === 'ready' && nearbyZones.length > 0 && <div className="chips">
+      {nearbyZones.map(z => <div key={z.id}>
+        <b>{zl(z)}</b><span>{t('distance')}: {z.distanceKm.toFixed(1)} {t('km')}</span>
+        <small>{req30(z)} {t('requests30')} · {z.available} {t('freeDrivers')}</small>
+      </div>)}
+    </div>}
+  </section>
   return <div className="driver" lang={lang}>
     <header className="dhead"><b className="brand"><i className="logo">R</i>RideWise</b><button aria-pressed={online} className={online ? 'primary' : ''} onClick={() => setOnline(o => !o)}>{online ? t('online') : t('offline')}</button></header>
-    {tab === 'home' && <><p className="muted">{t('hello', { n: name })} · {t('here')}: {zl(here)} {!live && <span className="badge medium">{t('demo')}</span>}</p>
-      <section className="panel rec">{rec}</section></>}
+    {tab === 'home' && <><p className="muted">{t('hello', { n: name })} · {t('here')}: {zl(currentZone)} {!live && <span className="badge medium">{t('demo')}</span>}</p>
+      <section className="panel rec">{rec}</section>{nearby}</>}
     {tab === 'map' && <section className="panel"><MapContainer key={me.id + lang + (mv?.to ?? '')} className="map small" scrollWheelZoom={false} bounds={stats.flatMap(zonePolygon)}>
       <TileLayer url="https://tile.openstreetmap.org/{z}/{x}/{y}.png" attribution="&copy; OpenStreetMap contributors" />
       {stats.map(z => <Polygon key={z.id} positions={zonePolygon(z)} pathOptions={{ color: LV[lv(z, 0)], fillColor: LV[lv(z, 0)], weight: z.id === here.id || z.id === dest?.id ? 4 : 1, fillOpacity: 0.25 }}>
-        <Tooltip permanent direction="center" className="zlabel">{zl(z).split(' (')[0]}<small>{t(lv(z, 0))}</small></Tooltip></Polygon>)}
+        <Tooltip direction="center" className="zlabel">{zl(z).split(' (')[0]}<small>{t(lv(z, 0))}</small></Tooltip></Polygon>)}
       {online && dest && <Polyline positions={[[orig.lat, orig.lng], [dest.lat, dest.lng]]} pathOptions={{ color: ROUTE, weight: 4, dashArray: '2 8' }} />}
-      <CircleMarker center={[orig.lat, orig.lng]} radius={8} pathOptions={{ color: '#fff', weight: 3, fillColor: ROUTE, fillOpacity: 1 }}><Tooltip permanent direction="bottom">{t('you')}</Tooltip></CircleMarker>
+      <CircleMarker center={[orig.lat, orig.lng]} radius={6} pathOptions={{ color: '#fff', weight: 3, fillColor: ROUTE, fillOpacity: 1 }}><Tooltip direction="bottom">{t('you')}</Tooltip></CircleMarker>
     </MapContainer></section>}
-    {tab === 'profile' && <section className="panel"><h2 className="big">{name}</h2><p className="muted">{me.id}</p><p>{zl(here)}</p>
+    {tab === 'profile' && <section className="panel"><h2 className="big">{name}</h2><p className="muted">{me.id}</p><p>{zl(currentZone)}</p>
       <h3>{t('language')}</h3><div className="btns">{LANGS.map(([k, n]) => <button key={k} className={k === lang ? 'primary' : ''} onClick={() => setLang(k)}>{n}</button>)}</div>
       <div className="mt"><button className="lg" onClick={c.onLogout}>{t('logout')}</button></div></section>}
-    <a className="switch" href="#centre">{t('centre')}</a>
     <nav className="tabs">{TABS.map(([k, l]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{t(l)}</button>)}</nav>
   </div>
 }

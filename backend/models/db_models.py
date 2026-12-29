@@ -188,21 +188,35 @@ class Driver(Base):
 
 
 class DriverCredential(Base):
-    """Persisted login credentials (drivers and Control Centre operators)."""
+    """Persisted driver login credentials."""
 
     __tablename__ = "driver_credentials"
-    __table_args__ = (
-        CheckConstraint(
-            "role IN ('driver', 'operator')",
-            name="ck_driver_credentials_valid_role",
-        ),
-    )
 
     driver_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     login_name: Mapped[str | None] = mapped_column(
         String(100), nullable=True, unique=True, index=True
     )
-    role: Mapped[str] = mapped_column(String(20), nullable=False, default="driver")
+    pin_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    last_login_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class ControllerCredential(Base):
+    """Persisted Control Centre controller credentials."""
+
+    __tablename__ = "controller_credentials"
+
+    controller_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    login_name: Mapped[str | None] = mapped_column(
+        String(100), nullable=True, unique=True, index=True
+    )
     pin_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     last_login_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

@@ -25,7 +25,7 @@ export default function ZoneMap({ stats, moves, selZone, onZone, selMove, onMove
       <TileLayer url="https://tile.openstreetmap.org/{z}/{x}/{y}.png" attribution="&copy; OpenStreetMap contributors" />
       {stats.map(z => <Polygon key={z.id} positions={zonePolygon(z)} eventHandlers={{ click: () => onZone(z.id) }}
         pathOptions={{ color: STATUS[z.status], fillColor: STATUS[z.status], weight: active(z) ? 4 : 2, fillOpacity: active(z) ? 0.35 : 0.2 }}>
-        <Tooltip permanent direction="center" className="zlabel">{short(z.name)}<small>{z.status === 'shortage' ? `short by ${-z.gap}` : z.status === 'surplus' ? `${z.gap} spare` : 'balanced'}</small></Tooltip></Polygon>)}
+        <Tooltip direction="center" className="zlabel zone-map-label">{short(z.name)}<small>{z.status === 'shortage' ? `short by ${-z.gap}` : z.status === 'surplus' ? `${z.gap} spare` : 'balanced'}</small></Tooltip></Polygon>)}
       {flows.filter(f => byId[f.from] && byId[f.to]).map(f => { const a = byId[f.from], b = byId[f.to]
         return <span key={f.from + f.to}>
           <Polyline positions={[[a.lat, a.lng], [b.lat, b.lng]]} pathOptions={{ color: ROUTE, weight: 2 + Math.min(8, f.n / 2), opacity: sm ? 0.2 : 0.75 }}>

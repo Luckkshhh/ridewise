@@ -49,7 +49,8 @@ export function DriverHome({ c }) {
         <table><thead><tr><th>Next</th><th>Predicted requests per hour</th></tr></thead><tbody>{[15, 30, 60].map(m =>
           <tr key={m}><td>{m} min</td><td>{Math.round(demandIn(trend, me.zone, sim.hour + m / 60, zone.demand))}</td></tr>)}</tbody></table></section>
       <section className="panel"><h2>Event alerts</h2>{alerts.length ? alerts.map(e => <p key={e.id}><b>{e.name}</b> at {e.venue}:{' '}
-        {e.start > sim.hour ? `starts ${fmt(e.start)}` : `ends ${fmt(e.end)}`}, about {e.attendance.toLocaleString('en-IN')} people.
+        {e.start > sim.hour ? `starts ${fmt(e.start)}` : `ends ${fmt(e.end)}`},{' '}
+        {e.attendance == null ? 'attendance unavailable.' : `about ${e.attendance.toLocaleString('en-IN')} people.`}
         Expect a surge in {zoneName(e.zone)}.</p>) : <p>No events affecting demand in the next 4 hours.</p>}</section>
     </div></>
 }

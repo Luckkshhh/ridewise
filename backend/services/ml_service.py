@@ -11,7 +11,8 @@ from __future__ import annotations
 import csv
 import math
 import os
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,18 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
+from geopy.distance import geodesic
+from sqlalchemy.orm import Session
+
+from services.db_service import (
+    fetch_events,
+    fetch_historical_demand,
+    fetch_zones,
+    save_predictions_upsert,
+)
+from models.schemas import PredictionRecord
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BACKEND_DIR / "data"
@@ -87,12 +100,54 @@ def get_model_name() -> str:
         return "HistGradientBoostingRegressor"
 
 
-@lru_cache(maxsize=1)
-def _load_ml_context() -> dict[str, Any]:
+_ML_CONTEXT_CACHE: dict[str, Any] = {"data": None, "expires_at": 0.0}
+_ML_CONTEXT_TTL_SECONDS = 300.0
+
+
+def _load_ml_context(db: Session, force_refresh: bool = False) -> dict[str, Any]:
+    """Load zones, events, and historical demand from PostgreSQL for ML inference (5-min TTL cache)."""
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _ML_CONTEXT_CACHE["data"] is not None
+        and now < _ML_CONTEXT_CACHE["expires_at"]
+    ):
+        return _ML_CONTEXT_CACHE["data"]
+
     bundle = load_model_bundle()
-    zones_df = pd.read_csv(DEFAULT_DATA_DIR / "zones.csv").sort_values("zone_id").reset_index(drop=True)
-    demand_df = pd.read_csv(DEFAULT_DATA_DIR / "historical_demand.csv")
-    demand_df["timestamp"] = pd.to_datetime(demand_df["timestamp"])
+    db_zones = fetch_zones(db)
+    db_events = fetch_events(db)
+    db_demand = fetch_historical_demand(db)
+
+    if not db_zones or not db_demand:
+        raise RuntimeError(
+            "PostgreSQL zones or historical_demand table is empty. Run data importer first."
+        )
+
+    zones_df = pd.DataFrame(
+        [
+            {
+                "zone_id": z.id,
+                "zone_name": z.name,
+                "latitude": z.latitude,
+                "longitude": z.longitude,
+            }
+            for z in db_zones
+        ]
+    ).sort_values("zone_id").reset_index(drop=True)
+
+    demand_df = pd.DataFrame(
+        [
+            {
+                "timestamp": pd.Timestamp(row.timestamp).tz_convert("Asia/Kolkata").tz_localize(None)
+                if getattr(row.timestamp, "tzinfo", None) is not None
+                else pd.Timestamp(row.timestamp),
+                "zone_id": row.zone_id,
+                "pickup_count": row.ride_demand,
+            }
+            for row in db_demand
+        ]
+    )
 
     event_type_to_code: dict[str, int] = bundle.get(
         "event_type_to_code",
@@ -108,41 +163,52 @@ def _load_ml_context() -> dict[str, Any]:
         },
     )
 
-    events_df = pd.read_csv(DEFAULT_DATA_DIR / "events.csv")
     prepared_events: list[dict[str, Any]] = []
-    for _, ev in events_df.iterrows():
-        start_dt = pd.Timestamp(f"{ev['event_date']} {ev['start_time']}:00")
-        end_dt = pd.Timestamp(f"{ev['event_date']} {ev['end_time']}:00")
+    for ev in db_events:
+        if ev.latitude is None or ev.longitude is None:
+            continue
+        start_dt = (
+            pd.Timestamp(ev.event_datetime).tz_convert("Asia/Kolkata").tz_localize(None)
+            if ev.event_datetime.tzinfo is not None
+            else pd.Timestamp(ev.event_datetime)
+        )
+        if ev.end_datetime is not None:
+            end_dt = (
+                pd.Timestamp(ev.end_datetime).tz_convert("Asia/Kolkata").tz_localize(None)
+                if ev.end_datetime.tzinfo is not None
+                else pd.Timestamp(ev.end_datetime)
+            )
+        else:
+            end_dt = start_dt + pd.Timedelta(hours=2)
         if end_dt <= start_dt:
             end_dt = end_dt + pd.Timedelta(days=1)
 
-        ev_type = str(ev["event_type"]).strip().lower()
+        ev_type = str(ev.category).strip().lower()
         if ev_type not in event_type_to_code:
             ev_type = "other"
 
-        raw_att = str(ev["estimated_attendance"]).strip().lower()
-        if raw_att in ("", "unknown", "nan", "none"):
+        if ev.estimated_attendance is None:
             att = EVENT_TYPE_DEFAULT_ATTENDANCE.get(ev_type, 2000.0)
             has_att = 0
         else:
-            att = float(raw_att)
+            att = float(ev.estimated_attendance)
             has_att = 1
 
         zone_dists: dict[str, float] = {}
         for _, z in zones_df.iterrows():
-            dist_km = _haversine_km(
-                float(ev["latitude"]),
-                float(ev["longitude"]),
-                float(z["latitude"]),
-                float(z["longitude"]),
+            dist_km = float(
+                geodesic(
+                    (float(ev.latitude), float(ev.longitude)),
+                    (float(z["latitude"]), float(z["longitude"])),
+                ).km
             )
             if dist_km <= EVENT_INFLUENCE_RADIUS_KM:
-                zone_dists[str(z["zone_id"])] = float(dist_km)
+                zone_dists[str(z["zone_id"])] = dist_km
 
         if zone_dists:
             prepared_events.append(
                 {
-                    "event_id": ev["event_id"],
+                    "event_id": ev.id,
                     "event_type_code": event_type_to_code[ev_type],
                     "start_dt": start_dt,
                     "end_dt": end_dt,
@@ -161,7 +227,7 @@ def _load_ml_context() -> dict[str, Any]:
         zone_series[str(zid)] = s
         zone_means[str(zid)] = float(s.mean()) if len(s) > 0 else 5.0
 
-    return {
+    ctx = {
         "bundle": bundle,
         "zones_df": zones_df,
         "events": prepared_events,
@@ -169,6 +235,9 @@ def _load_ml_context() -> dict[str, Any]:
         "zone_means": zone_means,
         "latest_date": demand_df["timestamp"].max().strftime("%Y-%m-%d"),
     }
+    _ML_CONTEXT_CACHE["data"] = ctx
+    _ML_CONTEXT_CACHE["expires_at"] = now + _ML_CONTEXT_TTL_SECONDS
+    return ctx
 
 
 def _compute_event_features(
@@ -213,12 +282,11 @@ def _lookup_lag(series: pd.Series, ts: pd.Timestamp, steps: int, fallback: float
     return float(fallback)
 
 
-def predict_zones_for_hour(
+def _predict_from_context(
+    ctx: dict[str, Any],
     hour: float,
     scenario: str = "event",
-) -> dict[str, int]:
-    """Predict 15-min demand for all 18 zones at the given decimal hour using `demand_model.pkl`."""
-    ctx = _load_ml_context()
+) -> tuple[dict[str, int], list[PredictionRecord]]:
     bundle = ctx["bundle"]
     model = bundle["model"]
     zone_to_code = bundle["zone_to_code"]
@@ -231,6 +299,7 @@ def predict_zones_for_hour(
         minute = 45
 
     ts = pd.Timestamp(f"{ctx['latest_date']} {whole_hour:02d}:{minute:02d}:00")
+    ts_aware = ts.to_pydatetime().replace(tzinfo=IST)
     day_of_week = int(ts.dayofweek)
     is_weekend = int(day_of_week >= 5)
 
@@ -242,6 +311,7 @@ def predict_zones_for_hour(
 
     rows = []
     zone_ids: list[str] = []
+    event_flags: list[bool] = []
     for _, z in ctx["zones_df"].iterrows():
         zid = str(z["zone_id"])
         series = ctx["zone_series"][zid]
@@ -274,30 +344,61 @@ def predict_zones_for_hour(
             }
         )
         zone_ids.append(zid)
+        event_flags.append(bool(ev_feats[0] == 1))
 
     X = pd.DataFrame(rows)[feature_cols]
     preds = np.clip(model.predict(X), 0.0, None)
-    return {zid: int(round(float(p))) for zid, p in zip(zone_ids, preds)}
+    demand_map = {zid: int(round(float(p))) for zid, p in zip(zone_ids, preds)}
+    records = [
+        PredictionRecord(
+            zone_id=zid,
+            predicted_demand=float(demand_map[zid]),
+            timestamp=ts_aware,
+            event_influence=ev_flag,
+        )
+        for zid, ev_flag in zip(zone_ids, event_flags)
+    ]
+    return demand_map, records
+
+
+def predict_zones_for_hour(
+    db: Session,
+    hour: float,
+    scenario: str = "event",
+    persist: bool = True,
+) -> dict[str, int]:
+    """Predict 15-min demand for all 18 zones from PostgreSQL data using `demand_model.pkl`."""
+    ctx = _load_ml_context(db)
+    demand_map, records = _predict_from_context(ctx, hour=hour, scenario=scenario)
+    if persist:
+        save_predictions_upsert(db, records)
+    return demand_map
 
 
 def predict_for_frontend(
+    db: Session,
     hour: float,
     scenario: str = "event",
     interval_minutes: int = 60,
+    persist: bool = True,
 ) -> dict[str, Any]:
-    """Return `{demand: {zone_id: int}, trend: [{hour, demand}]}` for the frontend."""
-    demand = predict_zones_for_hour(hour=hour, scenario=scenario)
+    """Return `{demand: {zone_id: int}, trend: [{hour, demand}]}` backed by PostgreSQL + ML."""
+    ctx = _load_ml_context(db)
+    demand, records = _predict_from_context(ctx, hour=hour, scenario=scenario)
+    if persist:
+        save_predictions_upsert(db, records)
+
     step_h = max(0.25, interval_minutes / 60.0)
     trend = []
     h = 0.0
     while h < 24.0 - 1e-6:
-        z_preds = predict_zones_for_hour(hour=h, scenario=scenario)
+        z_preds, _ = _predict_from_context(ctx, hour=h, scenario=scenario)
         trend.append({"hour": round(h, 2), "demand": sum(z_preds.values())})
         h += step_h
     return {"demand": demand, "trend": trend}
 
 
-def get_model_performance() -> dict[str, Any]:
+def get_model_performance(db: Session) -> dict[str, Any]:
     """Return real model evaluation metrics from `model_metrics.csv` and hourly comparison."""
     model_name = get_model_name()
     mae, rmse, n_rows = 2.957, 4.1549, 8640
@@ -311,7 +412,7 @@ def get_model_performance() -> dict[str, Any]:
                     n_rows = int(row["rows"])
                     break
 
-    ctx = _load_ml_context()
+    ctx = _load_ml_context(db)
     latest_date = ctx["latest_date"]
     points = []
     for h in range(24):
@@ -321,8 +422,8 @@ def get_model_performance() -> dict[str, Any]:
             if ts in s.index:
                 val = s.loc[ts]
                 actual_sum += int(val.iloc[0] if isinstance(val, pd.Series) else val)
-        pred_sum = sum(predict_zones_for_hour(hour=float(h), scenario="event").values())
-        points.append({"hour": h, "actual": actual_sum, "predicted": pred_sum})
+        z_preds, _ = _predict_from_context(ctx, hour=float(h), scenario="event")
+        points.append({"hour": h, "actual": actual_sum, "predicted": sum(z_preds.values())})
 
     return {
         "synthetic": False,
