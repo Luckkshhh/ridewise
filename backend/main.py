@@ -218,18 +218,13 @@ def get_predictions(
 ):
     """Return zone-level 15-minute demand predictions (ML-backed when hour/scenario given)."""
     if hour is not None or scenario is not None or interval is not None:
-        if db is None:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Database backend is required for ML predictions.",
-            )
         try:
             return ml_service.predict_for_frontend(
                 db=db,
                 hour=hour if hour is not None else 18.0,
                 scenario=scenario or "event",
                 interval_minutes=interval if interval is not None else 60,
-                persist=True,
+                persist=db is not None,
             )
         except Exception as exc:
             raise HTTPException(
@@ -296,15 +291,9 @@ def get_reposition_moves(
     """Run ML demand prediction + Dijkstra + greedy repositioning for the frontend."""
     zones, predictions, drivers, events, road_graph = _load_validated_data(db)
 
-    if db is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database backend is required for ML repositioning.",
-        )
-
     try:
         ml_demand = ml_service.predict_zones_for_hour(
-            db=db, hour=hour, scenario=scenario, persist=True
+            db=db, hour=hour, scenario=scenario, persist=db is not None
         )
     except Exception as exc:
         raise HTTPException(
@@ -520,16 +509,61 @@ def get_dashboard(
     )
 
 
+# In-memory auth store used only when USE_DATABASE_BACKEND=false (no PostgreSQL).
+_LOCAL_ACCOUNTS: dict[tuple[str, str], dict[str, str]] = {}
+_LOCAL_COUNTER = {"driver": 250, "operator": 0}
+
+
+def _hash_local_secret(secret: str) -> str:
+    import hashlib
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
 @app.post("/signup", response_model=LoginResponse, tags=["Auth"])
 def user_signup(
     payload: SignupRequest,
     db: Session | None = Depends(get_optional_db),
 ) -> LoginResponse:
-    """Create an account with a database-generated driver or controller ID."""
+    """Create an account with a database-generated (or local in-memory) driver/controller ID."""
     if db is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database backend is required to create accounts.",
+        role = payload.role if payload.role in ("driver", "operator") else "driver"
+        name = payload.loginName.strip()
+        key = (role, name.lower())
+        if not name or not payload.password.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="User name and password are required.",
+            )
+        if key in _LOCAL_ACCOUNTS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="User name already exists.",
+            )
+        _LOCAL_COUNTER[role] += 1
+        if role == "operator":
+            acct = {
+                "controllerId": f"CTRL-{_LOCAL_COUNTER[role]:03d}",
+                "loginName": name,
+                "role": "operator",
+                "pw_hash": _hash_local_secret(payload.password.strip()),
+            }
+            _LOCAL_ACCOUNTS[key] = acct
+            return LoginResponse(
+                controllerId=acct["controllerId"],
+                loginName=acct["loginName"],
+                role="operator",
+            )
+        acct = {
+            "driverId": f"KA-D{_LOCAL_COUNTER[role]:03d}",
+            "loginName": name,
+            "role": "driver",
+            "pw_hash": _hash_local_secret(payload.password.strip()),
+        }
+        _LOCAL_ACCOUNTS[key] = acct
+        return LoginResponse(
+            driverId=acct["driverId"],
+            loginName=acct["loginName"],
+            role="driver",
         )
     try:
         created = register_user_credential(
@@ -551,7 +585,7 @@ def driver_login(
     payload: LoginRequest,
     db: Session | None = Depends(get_optional_db),
 ) -> LoginResponse:
-    """Authenticate driver or operator and persist/verify credentials in PostgreSQL."""
+    """Authenticate driver or operator via PostgreSQL (or local in-memory store when db is None)."""
     identifier = (payload.loginName or payload.driverId or "").strip()
     secret = (payload.password or payload.pin or "").strip()
     if not identifier or not secret:
@@ -561,9 +595,25 @@ def driver_login(
         )
 
     if db is None:
+        role = payload.role if payload.role in ("driver", "operator") else "driver"
+        acct = _LOCAL_ACCOUNTS.get((role, identifier.lower()))
+        if acct and acct["pw_hash"] == _hash_local_secret(secret):
+            return LoginResponse(
+                driverId=acct.get("driverId"),
+                controllerId=acct.get("controllerId"),
+                loginName=acct["loginName"],
+                role=role,
+            )
+        # Allow demo driver ID + PIN 1234 (documented in frontend/README.md) when no DB is attached.
+        if role == "driver" and identifier.upper().startswith("KA-D") and secret == "1234":
+            return LoginResponse(
+                driverId=identifier.upper(),
+                loginName=identifier.upper(),
+                role="driver",
+            )
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database backend is required for authentication.",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid login name or password",
         )
 
     user = authenticate_and_store_driver_login(
@@ -810,9 +860,4 @@ def get_model_performance(
     db: Session | None = Depends(get_optional_db),
 ) -> dict:
     """Return ML model evaluation metrics and actual vs. predicted hourly curve."""
-    if db is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database backend is required for model performance metrics.",
-        )
     return ml_service.get_model_performance(db)

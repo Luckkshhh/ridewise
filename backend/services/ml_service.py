@@ -104,8 +104,8 @@ _ML_CONTEXT_CACHE: dict[str, Any] = {"data": None, "expires_at": 0.0}
 _ML_CONTEXT_TTL_SECONDS = 300.0
 
 
-def _load_ml_context(db: Session, force_refresh: bool = False) -> dict[str, Any]:
-    """Load zones, events, and historical demand from PostgreSQL for ML inference (5-min TTL cache)."""
+def _load_ml_context(db: Session | None, force_refresh: bool = False) -> dict[str, Any]:
+    """Load zones, events, and historical demand from PostgreSQL (or CSV fallback when db is None)."""
     now = time.monotonic()
     if (
         not force_refresh
@@ -115,39 +115,69 @@ def _load_ml_context(db: Session, force_refresh: bool = False) -> dict[str, Any]
         return _ML_CONTEXT_CACHE["data"]
 
     bundle = load_model_bundle()
-    db_zones = fetch_zones(db)
-    db_events = fetch_events(db)
-    db_demand = fetch_historical_demand(db)
+    if db is not None:
+        db_zones = fetch_zones(db)
+        db_events = fetch_events(db)
+        db_demand = fetch_historical_demand(db)
 
-    if not db_zones or not db_demand:
-        raise RuntimeError(
-            "PostgreSQL zones or historical_demand table is empty. Run data importer first."
+        if not db_zones or not db_demand:
+            raise RuntimeError(
+                "PostgreSQL zones or historical_demand table is empty. Run data importer first."
+            )
+
+        zones_df = pd.DataFrame(
+            [
+                {
+                    "zone_id": z.id,
+                    "zone_name": z.name,
+                    "latitude": z.latitude,
+                    "longitude": z.longitude,
+                }
+                for z in db_zones
+            ]
+        ).sort_values("zone_id").reset_index(drop=True)
+
+        demand_df = pd.DataFrame(
+            [
+                {
+                    "timestamp": pd.Timestamp(row.timestamp).tz_convert("Asia/Kolkata").tz_localize(None)
+                    if getattr(row.timestamp, "tzinfo", None) is not None
+                    else pd.Timestamp(row.timestamp),
+                    "zone_id": row.zone_id,
+                    "pickup_count": row.ride_demand,
+                }
+                for row in db_demand
+            ]
         )
+    else:
+        from types import SimpleNamespace
 
-    zones_df = pd.DataFrame(
-        [
-            {
-                "zone_id": z.id,
-                "zone_name": z.name,
-                "latitude": z.latitude,
-                "longitude": z.longitude,
-            }
-            for z in db_zones
-        ]
-    ).sort_values("zone_id").reset_index(drop=True)
+        zones_df = pd.read_csv(DEFAULT_DATA_DIR / "zones.csv").sort_values("zone_id").reset_index(drop=True)
+        demand_df = pd.read_csv(DEFAULT_DATA_DIR / "historical_demand.csv")
+        demand_df["timestamp"] = pd.to_datetime(demand_df["timestamp"])
+        if "pickup_count" not in demand_df.columns and "ride_demand" in demand_df.columns:
+            demand_df["pickup_count"] = demand_df["ride_demand"]
 
-    demand_df = pd.DataFrame(
-        [
-            {
-                "timestamp": pd.Timestamp(row.timestamp).tz_convert("Asia/Kolkata").tz_localize(None)
-                if getattr(row.timestamp, "tzinfo", None) is not None
-                else pd.Timestamp(row.timestamp),
-                "zone_id": row.zone_id,
-                "pickup_count": row.ride_demand,
-            }
-            for row in db_demand
-        ]
-    )
+        events_df = pd.read_csv(DEFAULT_DATA_DIR / "events.csv")
+        db_events = []
+        for _, row in events_df.iterrows():
+            raw_att = str(row.get("estimated_attendance", "")).strip().lower()
+            est_att = None if raw_att in ("", "unknown", "nan", "none") else int(float(raw_att))
+            start_ts = pd.Timestamp(f"{row['event_date']} {row['start_time']}:00")
+            end_ts = pd.Timestamp(f"{row['event_date']} {row['end_time']}:00")
+            if end_ts <= start_ts:
+                end_ts = end_ts + pd.Timedelta(days=1)
+            db_events.append(
+                SimpleNamespace(
+                    id=str(row["event_id"]),
+                    category=str(row.get("event_type", "other")),
+                    latitude=float(row["latitude"]) if pd.notna(row.get("latitude")) else None,
+                    longitude=float(row["longitude"]) if pd.notna(row.get("longitude")) else None,
+                    event_datetime=start_ts.to_pydatetime(),
+                    end_datetime=end_ts.to_pydatetime(),
+                    estimated_attendance=est_att,
+                )
+            )
 
     event_type_to_code: dict[str, int] = bundle.get(
         "event_type_to_code",
@@ -362,30 +392,30 @@ def _predict_from_context(
 
 
 def predict_zones_for_hour(
-    db: Session,
+    db: Session | None,
     hour: float,
     scenario: str = "event",
     persist: bool = True,
 ) -> dict[str, int]:
-    """Predict 15-min demand for all 18 zones from PostgreSQL data using `demand_model.pkl`."""
+    """Predict 15-min demand for all 18 zones using `demand_model.pkl`."""
     ctx = _load_ml_context(db)
     demand_map, records = _predict_from_context(ctx, hour=hour, scenario=scenario)
-    if persist:
+    if persist and db is not None:
         save_predictions_upsert(db, records)
     return demand_map
 
 
 def predict_for_frontend(
-    db: Session,
+    db: Session | None,
     hour: float,
     scenario: str = "event",
     interval_minutes: int = 60,
     persist: bool = True,
 ) -> dict[str, Any]:
-    """Return `{demand: {zone_id: int}, trend: [{hour, demand}]}` backed by PostgreSQL + ML."""
+    """Return `{demand: {zone_id: int}, trend: [{hour, demand}]}` backed by ML (DB or CSV)."""
     ctx = _load_ml_context(db)
     demand, records = _predict_from_context(ctx, hour=hour, scenario=scenario)
-    if persist:
+    if persist and db is not None:
         save_predictions_upsert(db, records)
 
     step_h = max(0.25, interval_minutes / 60.0)
@@ -398,7 +428,7 @@ def predict_for_frontend(
     return {"demand": demand, "trend": trend}
 
 
-def get_model_performance(db: Session) -> dict[str, Any]:
+def get_model_performance(db: Session | None) -> dict[str, Any]:
     """Return real model evaluation metrics from `model_metrics.csv` and hourly comparison."""
     model_name = get_model_name()
     mae, rmse, n_rows = 2.957, 4.1549, 8640
