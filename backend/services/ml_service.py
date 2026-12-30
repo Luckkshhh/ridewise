@@ -1,7 +1,7 @@
 """ML demand prediction service integrating `demand_model.pkl` without modification.
 
 Loads the pre-trained HistGradientBoostingRegressor bundle from
-`E:/ridewise/ml/demand_model.pkl` (or `ML_MODEL_PATH` env var) and uses
+`ml/demand_model.pkl` (relative to the repo root, or `ML_MODEL_PATH` env var) and uses
 `data/zones.csv`, `data/events.csv`, and `data/historical_demand.csv` to
 construct the exact 15 features expected by the model.
 """
@@ -35,7 +35,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BACKEND_DIR / "data"
-DEFAULT_ML_DIR = Path(os.getenv("RIDEWISE_ML_DIR", r"E:\ridewise\ml"))
+DEFAULT_ML_DIR = Path(os.getenv("RIDEWISE_ML_DIR", str(BACKEND_DIR.parent / "ml")))
 DEFAULT_MODEL_PATH = Path(os.getenv("ML_MODEL_PATH", str(DEFAULT_ML_DIR / "demand_model.pkl")))
 DEFAULT_METRICS_PATH = Path(
     os.getenv("ML_METRICS_PATH", str(DEFAULT_ML_DIR / "model_metrics.csv"))
