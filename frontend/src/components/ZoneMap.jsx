@@ -8,7 +8,7 @@ export const ST = { pending: ['Recommended', 'medium'], accepted: ['Accepted', '
 export const zonePolygon = z => z.polygon ?? Array.from({ length: 6 }, (_, i) => { const a = Math.PI / 3 * i + Math.PI / 6; return [z.lat + 0.025 * Math.sin(a), z.lng + 0.026 * Math.cos(a)] })
 const Grab = ({ onMap }) => { onMap(useMap()); return null }
 export const short = n => n.split(' (')[0]
-export const win = sim => `${fmt(sim.hour)} to ${fmt(sim.hour + 0.5)}`
+export const win = sim => `${fmt(sim.hour)} to ${fmt(sim.hour + (sim.windowH ?? 0.5))}`
 
 export default function ZoneMap({ stats, moves, selZone, onZone, selMove, onMove, height = 460 }) {
   const mapRef = useRef(null), byId = Object.fromEntries(stats.map(z => [z.id, z]))
@@ -42,7 +42,7 @@ export default function ZoneMap({ stats, moves, selZone, onZone, selMove, onMove
 export function ZoneInfo({ z, moves, zoneName }) {
   const list = (ms, k) => Object.entries(ms.reduce((a, m) => ({ ...a, [m[k]]: (a[m[k]] ?? 0) + 1 }), {})).map(([id, n]) => `${n} from/to ${zoneName(id)}`.replace('from/to', k === 'from' ? 'from' : 'to')).join(', ') || 'none'
   return <section className="panel"><div className="toolbar"><h2>{z.name}</h2><span className={`badge st-${z.status}`}>{z.status}</span></div>
-    <p>Predicted {req30(z)} requests in the next 30 minutes. Capacity is {z.available} ({z.available} free drivers, 1 request each per 30 minutes). Gap {z.gap > 0 ? '+' : ''}{z.gap}.</p>
+    <p>Needs {req30(z)} drivers for the window. {z.available} drivers are free. Gap {z.gap > 0 ? '+' : ''}{z.gap}.</p>{z.reason && <p>Still short after the moves: {z.reason}.</p>}
     <p>Incoming drivers: {list(moves.filter(m => m.to === z.id), 'from')}. Outgoing drivers: {list(moves.filter(m => m.from === z.id), 'to')}.</p></section>
 }
 
@@ -51,6 +51,6 @@ export function MoveInfo({ m, B, A, zoneName, status, sim }) {
   return <section className="panel"><div className="toolbar"><h2>{m.driverId}: {zoneName(m.from)} to {zoneName(m.to)}</h2>
     <span className={`badge ${ST[status][1]}`}>{ST[status][0]}</span></div>
     <p><b>Route:</b> {m.km} km, about {m.travelMin} min.</p>
-    <p><b>Why this driver:</b> {zoneName(m.to)} is short by {m.destShort} drivers for {win(sim)}. {m.driverId} is free, {m.km} km away and {m.willingness}% likely to accept, which scored best on distance and willingness.</p>
-    <p><b>Why {zoneName(m.from)} can spare them:</b> it has {m.sourceAvailable ?? f.available} free drivers and needs {need}. It keeps a reserve of {reserve}, so {m.sourceSpare ?? Math.max(0, f.gap - reserve)} can leave. After all moves it still has {m.sourceAfter ?? A.find(z => z.id === m.from).available}.</p></section>
+    <p><b>Why this driver:</b> {zoneName(m.to)} is short by {m.destShort} drivers for {win(sim)}. {m.driverId} is free, {m.km} km away and {m.willingness == null ? 'willing to move' : `${m.willingness}% likely to accept`}. The plan fills the most shortage first, then favours higher-priority zones, then the shortest total distance.</p>
+    <p><b>Why {zoneName(m.from)} can spare them:</b> it has {m.sourceAvailable ?? f.available} free drivers and needs {need}. {reserve > 0 ? `It keeps a reserve of ${reserve}, so` : 'Only drivers above its need leave, so'} {m.sourceSpare ?? Math.max(0, f.gap - reserve)} can leave. After all moves it still has {m.sourceAfter ?? A.find(z => z.id === m.from).available}.</p></section>
 }

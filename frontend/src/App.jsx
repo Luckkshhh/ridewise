@@ -26,7 +26,7 @@ const SUB = {
   Drivers: 'Who is online and where they are.', Repositioning: 'City-wide moves that balance supply and demand.' }
 export default function App() {
   const [page, setPage] = useState('Command Centre')
-  const [sim, setSim] = useState({ hour: 18, scenario: 'event', interval: 60 })
+  const [sim, setSim] = useState({ hour: 18, scenario: 'event', interval: 60, windowH: isLive ? 0.25 : 0.5 })
   const [base, setBase] = useState(null)
   const [data, setData] = useState(null)
   const [approved, setApproved] = useState({})
@@ -59,7 +59,7 @@ export default function App() {
     let stale = false
     if (isLive && tick) api.getDrivers().then(d => { if (!stale) setBase(b => ({ ...b, drivers: d })) }).catch(() => {})
     Promise.all([api.predict({ ...sim, scenario: 'normal' }), api.predict({ ...sim, scenario: 'event' }), api.reposition(sim), api.getResponses()])
-      .then(([normal, event, moves, resp]) => { if (!stale) { setData({ normal, event, moves, sim, at: new Date() }); setServerResp(resp); setError('') } })
+      .then(([normal, event, plan, resp]) => { if (!stale) { setData({ normal, event, moves: plan.moves, plan, sim, at: new Date() }); setServerResp(resp); setError('') } })
       .catch(e => { if (!stale) setError(e.message) })
     return () => { stale = true }
   }, [sim, tick])
@@ -77,7 +77,9 @@ export default function App() {
 
   const drivers = base.drivers.map(d => { const z = base.zones.find(z => z.id === approved[d.id]); return z ? { ...d, zone: z.id, lat: z.lat, lng: z.lng, status: 'repositioning' } : d })
   // approved drivers count towards their destination
-  const stats = zoneStats(base.zones, drivers.map(d => d.status === 'repositioning' ? { ...d, status: 'available' } : d), data[data.sim.scenario].demand)
+  // Live mode: how many drivers each zone needs comes from the backend plan, never from a frontend rule.
+  const needs = data.plan.zones && Object.fromEntries(data.plan.zones.map(z => [z.zone_id, z.required_drivers]))
+  const stats = zoneStats(base.zones, drivers.map(d => d.status === 'repositioning' ? { ...d, status: 'available' } : d), data[data.sim.scenario].demand, needs)
   const moves = data.moves.filter(m => !approved[m.driverId] && !declined.includes(m.driverId))
   const zoneName = id => base.zones.find(z => z.id === id)?.name ?? id
   const send = (list, status) => Promise.all(list.map(m => api.postResponse(m.driverId, { status, to: m.to })))
@@ -109,10 +111,13 @@ export default function App() {
 
   const demandNow = data[sd.scenario].demand, moveTo = Object.fromEntries(data.moves.map(m => [m.driverId, m.to]))
   const afterDrivers = base.drivers.map(d => { const z = base.zones.find(z => z.id === moveTo[d.id]); return z ? { ...d, zone: z.id, lat: z.lat, lng: z.lng } : d })
-  const before = zoneStats(base.zones, base.drivers, demandNow), after = zoneStats(base.zones, afterDrivers, demandNow)
+  const planStats = key => data.plan.zones && base.zones.map(z => { const p = data.plan.zones.find(x => x.zone_id === z.id)
+    const available = p[`available_${key}`], gap = p[`gap_${key}`]
+    return { ...z, demand: p.predicted_demand, available, needed: p.required_drivers, gap, status: p[`status_${key}`], reason: p.unfilled_reason } })
+  const before = planStats('before') ?? zoneStats(base.zones, base.drivers, demandNow), after = planStats('after') ?? zoneStats(base.zones, afterDrivers, demandNow)
   const respond = id => completed.includes(id) ? 'completed' : approved[id] ? 'accepted' : declined.includes(id) ? 'declined' : 'pending'
   const mv = data.moves.find(m => m.driverId === meId)
-  const tc = makeTC(lang), ccLang = lang === 'kn' ? 'kn' : 'en'
+  const tc = makeTC(lang, isLive ? 15 : 30), ccLang = lang === 'kn' ? 'kn' : 'en'
   const cc = { tc, lang: ccLang, scenario: sd.scenario, pending: data.sim !== sim, error, traffic: data[sd.scenario].traffic, events: base.events, fleet: drivers, onRefresh: () => setTick(n => n + 1),
     onAccept: m => approve([m]), onReject: m => isLive ? send([m], 'declined') : setDeclined(d => [...d, m.driverId]), before, after, moves: data.moves, status: respond, zoneName, drivers: base.drivers, afterDrivers, sim: sd, at: data.at, live: isLive,
     selZone: selected, setSelZone: id => setSelected(s => s === id ? null : id), selMove, setSelMove: id => setSelMove(s => s === id ? null : id) }
@@ -162,9 +167,9 @@ export default function App() {
     <main>
       <div className="page-head"><h1>{page === 'Command Centre' ? tc('tCommand') : tc('p:' + page)}</h1>{(page === 'Command Centre' || ccLang === 'en') && <p>{page === 'Command Centre' ? tc('subCommand') : SUB[page]}</p>}</div>
       <header className="panel toolbar controls"><span className={`badge ${isLive ? 'high' : 'medium'}`}>{isLive ? tc('liveApi') : tc('simulated')}</span>
-        <div className="seg">{[['normal', tc('scNormal')], ['event', tc('scEvent')]].map(([k, l]) =>
+        <div className="seg">{[['normal', isLive ? 'Events off (replay)' : tc('scNormal')], ['event', tc('scEvent')]].map(([k, l]) =>
           <button key={k} className={sim.scenario === k ? 'on' : ''} onClick={() => change({ scenario: k })}>{l}</button>)}</div>
-        <label className="slider">{tc('time')} <b>{fmt(sim.hour)} to {fmt(sim.hour + 0.5)}</b>
+        <label className="slider">{tc('time')} <b>{fmt(sim.hour)} to {fmt(sim.hour + sim.windowH)}</b>
           <input type="range" min="0" max={24 - sim.interval / 60} step={sim.interval / 60} value={sim.hour}
             onChange={e => change({ hour: +e.target.value })} /></label>
         <label>{tc('interval')} <select value={sim.interval} onChange={e => {
@@ -174,6 +179,7 @@ export default function App() {
         {selected && <button onClick={() => setSelected(null)}>{tc('clearZone', { z: zoneName(selected) })}</button>}
         <span className="grow" /><select aria-label={tc('language')} value={ccLang} onChange={e => chooseLang(e.target.value)}><option value="en">English</option><option value="kn">ಕನ್ನಡ</option></select>
       </header>
+      {isLive && data.event.replay_date && <p className="notice">Replay, not a live forecast: demand is predicted for {data.event.replay_date} using the real recorded demand just before the chosen time. "Events off" only switches the event inputs off. The recorded demand still contains any event's effect, so it is not a true no-event forecast.</p>}
       {error && <p className="notice bad">{tc('errLoad', { e: error })} <button onClick={() => setTick(n => n + 1)}>{tc('retry')}</button></p>}
       {page === 'Command Centre' && <CommandCentre cc={cc} />}
       {page === 'Driver Allocation' && <AllocationPage cc={cc} />}

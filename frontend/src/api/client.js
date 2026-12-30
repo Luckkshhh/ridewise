@@ -135,8 +135,9 @@ export async function predict({ hour, scenario, interval }) {
   for (let h = 0; h < 24; h += interval / 60) trend.push({ hour: h, demand: mock.demandAt(h, scenario) })
   return { demand: mock.demandAt(hour, scenario), trend }
 }
+// Returns { moves, zones }. `zones` holds the backend's per-zone before/after numbers (null in mock mode).
 export async function reposition({ hour, scenario }) {
-  if (BASE) return get('/reposition', { hour, scenario })
-  return recommend(mock.zones, mock.drivers, mock.demandAt(hour, scenario))
+  if (BASE) return get('/reposition/plan', { hour, scenario })
+  return { moves: recommend(mock.zones, mock.drivers, mock.demandAt(hour, scenario)), zones: null }
 }
 export const getModelPerformance = async () => BASE ? get('/model-performance') : mock.modelPerformance()

@@ -7,13 +7,15 @@ prediction modules.
 Implements:
 - Weighted event-aware priority scoring
 - Dijkstra-backed shortest road distance lookups (via services.distance)
-- Deterministic greedy driver-to-zone allocation
+- Min-cost-flow driver-to-zone allocation (max fill, then priority, then distance)
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+import logging
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Mapping, Sequence
 
@@ -24,7 +26,9 @@ from models.schemas import (
     PriorityWeights,
     ZoneInput,
 )
-from services.distance import RoadGraph, build_default_road_graph, haversine_km
+from services.distance import RoadGraph, build_zone_road_graph, haversine_km
+
+logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -42,6 +46,18 @@ DEFAULT_ATTENDANCE_CAP = 40000.0
 DEFAULT_EVENT_PROXIMITY_RADIUS_KM = 10.0
 DEFAULT_EVENT_TIME_HORIZON_MINUTES = 360.0
 DEFAULT_DISTANCE_NORMALIZATION_KM = 30.0
+
+# Single definition of demand per driver: the model predicts requests per 15 minutes,
+# and one driver serves this many requests in that time. Everything else derives from it.
+REQUESTS_PER_DRIVER_PER_15_MIN = 1.0
+
+# Longest allowed single reposition move. Override with RIDEWISE_MAX_REPOSITION_KM.
+DEFAULT_MAX_REPOSITION_KM = float(os.getenv("RIDEWISE_MAX_REPOSITION_KM", "10"))
+
+# Integer scales for the min-cost flow (km -> 0.01 km, priority -> 0.001 steps).
+DISTANCE_SCALE = 100
+PRIORITY_UNIT = 10**9
+COUNT_REWARD = 10**18
 
 
 @dataclass(frozen=True)
@@ -88,7 +104,7 @@ def calculate_required_drivers(
     if max_capacity is not None and max_capacity < 0:
         raise ValueError(f"max_capacity must be non-negative, got {max_capacity}")
 
-    required = math.ceil(predicted_demand * (1.0 + buffer_ratio))
+    required = math.ceil(predicted_demand * (1.0 + buffer_ratio) / REQUESTS_PER_DRIVER_PER_15_MIN)
     if max_capacity is not None:
         required = min(required, max_capacity)
     return required
@@ -400,6 +416,140 @@ def _build_reason(
     return f"Predicted driver shortage in {zone_name}"
 
 
+def event_status_at(event: EventRecord, when: datetime) -> str:
+    """Return 'upcoming', 'ongoing' or 'completed' for an event at the given time."""
+    start = _parse_event_datetime(event.date, event.start_time)
+    end = _parse_event_datetime(event.date, event.end_time)
+    if end < start:
+        end += timedelta(days=1)
+    when = _normalize_timestamp(when)
+    if when < start:
+        return "upcoming"
+    return "ongoing" if when <= end else "completed"
+
+
+def active_events_at(events: Sequence[EventRecord], when: datetime) -> list[EventRecord]:
+    """Events that are on now or start within the priority time horizon, status set for `when`."""
+    stamped = [event.model_copy(update={"status": event_status_at(event, when)}) for event in events]
+    horizon = timedelta(minutes=DEFAULT_EVENT_TIME_HORIZON_MINUTES)
+    return [
+        event
+        for event in stamped
+        if event.status == "ongoing"
+        or (
+            event.status == "upcoming"
+            and _parse_event_datetime(event.date, event.start_time) - _normalize_timestamp(when) < horizon
+        )
+    ]
+
+
+def unreachable_zones(graph: RoadGraph, zone_ids: Sequence[str]) -> list[str]:
+    """Zones outside the largest connected part of the road graph (they can never be routed)."""
+    parts = {z: frozenset(graph.all_shortest_distances_from(z)) | {z} for z in zone_ids}
+    if not parts:
+        return []
+    main_part = max(parts.values(), key=lambda p: (len(p), sorted(p)))
+    return sorted(z for z in zone_ids if z not in main_part)
+
+
+def _min_cost_flow(
+    supply: Mapping[str, int],
+    need: Mapping[str, int],
+    edge_cost: Mapping[tuple[str, str], int],
+    reward: Mapping[str, int],
+) -> dict[tuple[str, str], int]:
+    """Integer min-cost flow from supply zones to shortage zones.
+
+    Every unit delivered earns COUNT_REWARD plus the destination's `reward`, and costs the
+    edge cost. COUNT_REWARD is larger than any combined reward and cost difference, so the
+    result fills as many units as possible first, then favours high-reward destinations, then
+    minimises distance. Ties resolve in sorted zone order, so results are deterministic.
+    """
+    names = ["S", "T", *[("s", z) for z in sorted(supply)], *[("d", z) for z in sorted(need)]]
+    idx = {n: i for i, n in enumerate(names)}
+    adj: list[list[list[int]]] = [[] for _ in names]  # edge = [to, capacity, cost, reverse index]
+
+    def add(u: int, v: int, cap: int, cost: int) -> list[int]:
+        adj[u].append([v, cap, cost, len(adj[v])])
+        adj[v].append([u, 0, -cost, len(adj[u]) - 1])
+        return adj[u][-1]
+
+    for z, cap in sorted(supply.items()):
+        add(idx["S"], idx[("s", z)], cap, 0)
+    for z, cap in sorted(need.items()):
+        add(idx[("d", z)], idx["T"], cap, -(COUNT_REWARD + reward.get(z, 0)))
+    pair_edges = {
+        (s, d): add(idx[("s", s)], idx[("d", d)], min(supply[s], need[d]), cost)
+        for (s, d), cost in sorted(edge_cost.items())
+    }
+
+    inf = float("inf")
+    while True:
+        dist = [inf] * len(names)
+        dist[idx["S"]] = 0
+        came: list[tuple[int, int] | None] = [None] * len(names)
+        queue, queued = [idx["S"]], {idx["S"]}
+        while queue:
+            u = queue.pop(0)
+            queued.discard(u)
+            for k, (v, cap, cost, _) in enumerate(adj[u]):
+                if cap > 0 and dist[u] + cost < dist[v]:
+                    dist[v] = dist[u] + cost
+                    came[v] = (u, k)
+                    if v not in queued:
+                        queue.append(v)
+                        queued.add(v)
+        if dist[idx["T"]] >= 0:
+            break
+        push, v = inf, idx["T"]
+        while v != idx["S"]:
+            u, k = came[v]  # type: ignore[misc]
+            push = min(push, adj[u][k][1])
+            v = u
+        v = idx["T"]
+        while v != idx["S"]:
+            u, k = came[v]  # type: ignore[misc]
+            adj[u][k][1] -= int(push)
+            adj[v][adj[u][k][3]][1] += int(push)
+            v = u
+
+    return {
+        pair: min(supply[pair[0]], need[pair[1]]) - edge[1]
+        for pair, edge in pair_edges.items()
+        if min(supply[pair[0]], need[pair[1]]) - edge[1] > 0
+    }
+
+
+def _zone_status(available: int, required: int) -> str:
+    return "shortage" if available < required else "surplus" if available > required else "balanced"
+
+
+def _unfilled_reason(
+    zone_id: str,
+    surplus: Mapping[str, int],
+    movable: Mapping[str, int],
+    dist_from: Mapping[str, Mapping[str, float]],
+    names: Mapping[str, str],
+    max_km: float | None,
+) -> str:
+    """Explain why a shortage zone still has missing drivers after allocation."""
+    if not surplus:
+        return "no zone has spare drivers"
+    reachable = {s: dist_from[s][zone_id] for s in surplus if s != zone_id and zone_id in dist_from[s]}
+    if not reachable:
+        return "no road connection to any zone with spare drivers"
+    in_range = {s: d for s, d in reachable.items() if max_km is None or d <= max_km}
+    if not in_range:
+        s, d = min(reachable.items(), key=lambda kv: (kv[1], kv[0]))
+        return f"no spare driver within {max_km:g} km (nearest spare is in {names[s]}, {d:.1f} km)"
+    movers = sum(movable.get(s, 0) for s in in_range)
+    if movers == 0:
+        spare = sum(surplus[s] for s in in_range)
+        return f"{spare} spare driver(s) in range, but none is willing to reposition"
+    limit = "" if max_km is None else f" within {max_km:g} km"
+    return f"all {movers} movable spare drivers{limit} were used for other shortage zones"
+
+
 def generate_recommendations(
     zones: Sequence[ZoneInput],
     predictions: Sequence[PredictionRecord],
@@ -408,15 +558,22 @@ def generate_recommendations(
     road_graph: RoadGraph | None = None,
     weights: PriorityWeights | None = None,
     reference_time: datetime | None = None,
-    max_travel_distance_km: float | None = None,
+    max_travel_distance_km: float | None = DEFAULT_MAX_REPOSITION_KM,
     demand_includes_event: bool = True,
 ) -> dict[str, object]:
-    """Run the full event-aware greedy driver repositioning workflow.
+    """Plan driver moves from surplus zones to shortage zones.
 
-    Pure function: never mutates the passed driver records or their statuses.
+    Rules: only Available and willing drivers move; a zone never gives more than its
+    surplus; each driver is used once; no move is longer than `max_travel_distance_km`
+    (None means no limit). Among all plans, it fills as many missing drivers as possible,
+    then favours higher-priority zones (shortage size and event score), then minimises total
+    distance. Pure function: never mutates the passed driver records.
     """
     zone_map, prediction_map = _validate_inputs(zones, predictions, drivers, events)
-    graph = road_graph if road_graph is not None else build_default_road_graph(zone_map.keys())
+    graph = road_graph if road_graph is not None else build_zone_road_graph(zones)
+    lost = unreachable_zones(graph, sorted(zone_map))
+    if lost:
+        logger.warning("Zones not connected to the road graph, they cannot get drivers: %s", lost)
     active_weights = weights if weights is not None else PriorityWeights()
 
     if reference_time is None and predictions:
@@ -427,204 +584,117 @@ def generate_recommendations(
         ref_time = datetime.now(IST)
 
     zone_states = build_zone_states(zones=zones, predictions=predictions, drivers=drivers)
-    surplus_remaining = identify_surplus_zones(zone_states)
-    shortage_remaining = identify_shortage_zones(zone_states)
+    names = {zone_id: state.name for zone_id, state in zone_states.items()}
+    surplus = identify_surplus_zones(zone_states)
+    shortage = identify_shortage_zones(zone_states)
 
-    if not shortage_remaining or not surplus_remaining:
-        remaining = [
-            {
-                "zone_id": zone_id,
-                "zone_name": zone_states[zone_id].name,
-                "missing_drivers": missing,
-            }
-            for zone_id, missing in sorted(shortage_remaining.items())
-        ]
-        return {
-            "total_recommendations": 0,
-            "recommendations": [],
-            "remaining_shortages": remaining,
-            "unfulfilled_driver_requirements": sum(shortage_remaining.values()),
-        }
+    willing: dict[str, list[DriverRecord]] = {}
+    for driver in sorted(drivers, key=lambda item: item.driver_id):
+        if driver.status == "Available" and driver.willing_to_reposition and driver.current_zone in surplus:
+            willing.setdefault(driver.current_zone, []).append(driver)
+    movable = {z: min(surplus[z], len(willing.get(z, []))) for z in surplus}
+    dist_from = {s: graph.all_shortest_distances_from(s) for s in surplus}
 
-    # Collect strictly eligible drivers: Available, willing, and currently in a surplus zone.
-    eligible_drivers = sorted(
-        (
-            driver
-            for driver in drivers
-            if driver.status == "Available"
-            and driver.willing_to_reposition
-            and driver.current_zone in surplus_remaining
-        ),
-        key=lambda item: (item.current_zone, item.driver_id),
-    )
-
-    if not eligible_drivers:
-        remaining = [
-            {
-                "zone_id": zone_id,
-                "zone_name": zone_states[zone_id].name,
-                "missing_drivers": missing,
-            }
-            for zone_id, missing in sorted(shortage_remaining.items())
-        ]
-        return {
-            "total_recommendations": 0,
-            "recommendations": [],
-            "remaining_shortages": remaining,
-            "unfulfilled_driver_requirements": sum(shortage_remaining.values()),
-        }
-
-    # Precompute Dijkstra shortest distances from each active surplus zone once.
-    distance_cache: dict[str, dict[str, float]] = {
-        src_zone: graph.all_shortest_distances_from(src_zone)
-        for src_zone in surplus_remaining
-    }
-
-    # Precompute event priority scores per shortage zone.
     event_scores: dict[str, tuple[float, EventRecord | None]] = {}
-    for dest_zone_id in shortage_remaining:
+    for dest_zone_id in shortage:
         pred = prediction_map.get(dest_zone_id)
-        pred_event_flag = pred.event_influence if pred is not None else False
         event_scores[dest_zone_id] = calculate_event_priority(
             zone=zone_states[dest_zone_id],
             events=events,
             reference_time=ref_time,
             road_graph=graph,
             demand_includes_event=demand_includes_event,
-            prediction_event_influence=pred_event_flag,
+            prediction_event_influence=pred.event_influence if pred is not None else False,
+        )
+    max_shortage = max(shortage.values(), default=0)
+
+    def zone_priority(dest: str, distance_km: float) -> float:
+        return calculate_zone_priority(
+            shortage=shortage[dest],
+            required_drivers=zone_states[dest].required_drivers,
+            max_shortage=max_shortage,
+            event_score=event_scores[dest][0],
+            distance_km=distance_km,
+            weights=active_weights,
         )
 
-    # Determine distance normalization horizon (at least default 30 km for stable scoring).
-    max_observed_distance = DEFAULT_DISTANCE_NORMALIZATION_KM
-    for dest_distances in distance_cache.values():
-        for dest_zone_id in shortage_remaining:
-            if dest_zone_id in dest_distances:
-                max_observed_distance = max(max_observed_distance, dest_distances[dest_zone_id])
+    edge_cost: dict[tuple[str, str], int] = {}
+    for src in [s for s, n in movable.items() if n > 0]:
+        for dest in shortage:
+            km = dist_from[src].get(dest)
+            if src == dest or km is None:
+                continue
+            if max_travel_distance_km is not None and km > max_travel_distance_km:
+                continue
+            edge_cost[(src, dest)] = int(round(km * DISTANCE_SCALE))
+    reward = {dest: int(max(0.0, zone_priority(dest, 0.0)) * 1000) * PRIORITY_UNIT for dest in shortage}
+    flows = _min_cost_flow({s: n for s, n in movable.items() if n > 0}, shortage, edge_cost, reward)
 
-    max_shortage = max(shortage_remaining.values())
-
-    assigned_drivers: set[str] = set()
     recommendations: list[dict[str, object]] = []
+    drivers_in = {z: 0 for z in zone_states}
+    drivers_out = {z: 0 for z in zone_states}
+    next_driver = {z: 0 for z in willing}
+    for (src, dest), count in sorted(flows.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        km = dist_from[src][dest]
+        event_score, best_event = event_scores[dest]
+        for _ in range(count):
+            driver = willing[src][next_driver[src]]
+            next_driver[src] += 1
+            recommendations.append(
+                {
+                    "driver_id": driver.driver_id,
+                    "from_zone": names[src],
+                    "to_zone": names[dest],
+                    "from_zone_id": src,
+                    "to_zone_id": dest,
+                    "reason": _build_reason(dest, names[dest], best_event, event_score),
+                    "estimated_distance_km": round(km, 2),
+                    "priority_score": zone_priority(dest, km),
+                }
+            )
+            drivers_in[dest] += 1
+            drivers_out[src] += 1
 
-    # Deterministic greedy allocation loop:
-    # At each iteration select the single highest-priority valid (driver, destination) pair,
-    # recomputing shortage scores as destinations fill so remaining needs stay balanced.
-    while shortage_remaining and surplus_remaining:
-        best_candidate: tuple[float, float, str, str, DriverRecord] | None = None
-
-        for driver in eligible_drivers:
-            if driver.driver_id in assigned_drivers:
-                continue
-            src_zone = driver.current_zone
-            if surplus_remaining.get(src_zone, 0) <= 0:
-                continue
-
-            src_distances = distance_cache.get(src_zone, {})
-            for dest_zone_id, missing_count in shortage_remaining.items():
-                if missing_count <= 0 or dest_zone_id == src_zone:
-                    continue
-                if dest_zone_id not in src_distances:
-                    # Unreachable via road graph — never substitute straight-line distance.
-                    continue
-
-                distance_km = src_distances[dest_zone_id]
-                if max_travel_distance_km is not None and distance_km > max_travel_distance_km:
-                    continue
-
-                dest_state = zone_states[dest_zone_id]
-                event_score, _ = event_scores[dest_zone_id]
-                priority = calculate_zone_priority(
-                    shortage=missing_count,
-                    required_drivers=dest_state.required_drivers,
-                    max_shortage=max_shortage,
-                    event_score=event_score,
-                    distance_km=distance_km,
-                    weights=active_weights,
-                    max_distance_km=max_observed_distance,
-                )
-
-                # Deterministic ordering:
-                # 1. Higher priority_score wins
-                # 2. Shorter road distance wins on tie
-                # 3. Lexicographically smaller destination zone_id
-                # 4. Lexicographically smaller driver_id
-                candidate_key = (priority, -distance_km, dest_zone_id, driver.driver_id)
-                if best_candidate is None:
-                    best_candidate = (priority, distance_km, dest_zone_id, driver.driver_id, driver)
-                else:
-                    best_key = (
-                        best_candidate[0],
-                        -best_candidate[1],
-                        best_candidate[2],
-                        best_candidate[3],
-                    )
-                    if (
-                        candidate_key[0] > best_key[0]
-                        or (candidate_key[0] == best_key[0] and candidate_key[1] > best_key[1])
-                        or (
-                            candidate_key[0] == best_key[0]
-                            and candidate_key[1] == best_key[1]
-                            and candidate_key[2] < best_key[2]
-                        )
-                        or (
-                            candidate_key[0] == best_key[0]
-                            and candidate_key[1] == best_key[1]
-                            and candidate_key[2] == best_key[2]
-                            and candidate_key[3] < best_key[3]
-                        )
-                    ):
-                        best_candidate = (
-                            priority,
-                            distance_km,
-                            dest_zone_id,
-                            driver.driver_id,
-                            driver,
-                        )
-
-        if best_candidate is None:
-            break
-
-        priority_score, distance_km, dest_zone_id, driver_id, driver = best_candidate
-        src_zone_id = driver.current_zone
-        event_score, best_event = event_scores[dest_zone_id]
-
-        assigned_drivers.add(driver_id)
-        surplus_remaining[src_zone_id] -= 1
-        if surplus_remaining[src_zone_id] <= 0:
-            del surplus_remaining[src_zone_id]
-
-        shortage_remaining[dest_zone_id] -= 1
-        if shortage_remaining[dest_zone_id] <= 0:
-            del shortage_remaining[dest_zone_id]
-
-        recommendations.append(
+    remaining_shortages = []
+    zone_rows = []
+    for zone_id, state in zone_states.items():
+        after = state.available_drivers + drivers_in[zone_id] - drivers_out[zone_id]
+        missing = max(0, state.required_drivers - after)
+        reason = (
+            _unfilled_reason(zone_id, surplus, movable, dist_from, names, max_travel_distance_km)
+            if missing
+            else None
+        )
+        if missing:
+            remaining_shortages.append(
+                {"zone_id": zone_id, "zone_name": state.name, "missing_drivers": missing, "reason": reason}
+            )
+        zone_rows.append(
             {
-                "driver_id": driver_id,
-                "from_zone": zone_states[src_zone_id].name,
-                "to_zone": zone_states[dest_zone_id].name,
-                "reason": _build_reason(
-                    zone_id=dest_zone_id,
-                    zone_name=zone_states[dest_zone_id].name,
-                    best_event=best_event,
-                    event_score=event_score,
-                ),
-                "estimated_distance_km": round(distance_km, 2),
-                "priority_score": priority_score,
+                "zone_id": zone_id,
+                "zone_name": state.name,
+                "latitude": state.latitude,
+                "longitude": state.longitude,
+                "predicted_demand": state.predicted_demand,
+                "required_drivers": state.required_drivers,
+                "available_before": state.available_drivers,
+                "drivers_in": drivers_in[zone_id],
+                "drivers_out": drivers_out[zone_id],
+                "available_after": after,
+                "gap_before": state.available_drivers - state.required_drivers,
+                "gap_after": after - state.required_drivers,
+                "status_before": _zone_status(state.available_drivers, state.required_drivers),
+                "status_after": _zone_status(after, state.required_drivers),
+                "unwilling_spare": surplus.get(zone_id, 0) - movable.get(zone_id, 0),
+                "unfilled_reason": reason,
             }
         )
 
-    remaining_shortages = [
-        {
-            "zone_id": zone_id,
-            "zone_name": zone_states[zone_id].name,
-            "missing_drivers": missing,
-        }
-        for zone_id, missing in sorted(shortage_remaining.items())
-    ]
-
+    remaining_shortages.sort(key=lambda item: item["zone_id"])
     return {
         "total_recommendations": len(recommendations),
         "recommendations": recommendations,
         "remaining_shortages": remaining_shortages,
-        "unfulfilled_driver_requirements": sum(shortage_remaining.values()),
+        "unfulfilled_driver_requirements": sum(r["missing_drivers"] for r in remaining_shortages),
+        "zones": zone_rows,
     }

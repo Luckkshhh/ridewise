@@ -36,7 +36,12 @@ from models.schemas import (
     ZoneDashboardSummary,
     ZoneResponse,
 )
-from reposition import build_zone_states, generate_recommendations
+from reposition import (
+    DEFAULT_MAX_REPOSITION_KM,
+    active_events_at,
+    build_zone_states,
+    generate_recommendations,
+)
 from services.data_service import DataNotFoundError, DataService, DataValidationError
 from services.db_service import (
     DatabaseQueryError,
@@ -113,7 +118,7 @@ def _load_validated_data(db: Session | None = None):
     if db is not None:
         try:
             zones, predictions, drivers, events = load_api_inputs_from_db(db)
-            road_graph = data_service.load_road_graph(zone_ids={z.zone_id for z in zones})
+            road_graph = data_service.load_road_graph(zones)
             return zones, predictions, drivers, events, road_graph
         except DatabaseQueryError as exc:
             raise HTTPException(
@@ -282,85 +287,124 @@ def get_drivers(
     return results
 
 
-@app.get("/reposition", tags=["Repositioning"])
-def get_reposition_moves(
-    hour: float = Query(default=18.0, description="Decimal hour for demand forecast"),
-    scenario: str = Query(default="event", description="'normal' or 'event'"),
-    db: Session | None = Depends(get_optional_db),
-) -> list[dict]:
-    """Run ML demand prediction + Dijkstra + greedy repositioning for the frontend."""
-    zones, predictions, drivers, events, road_graph = _load_validated_data(db)
+# Trip economics shown on driver offers. These are placeholder assumptions, not measured values.
+SPEED_KMPH = 22.0
+FARE_INR = 180
+COST_PER_KM_INR = 5
+TRIPS_PER_DRIVER_PER_HOUR = 2.0
+EARNING_WINDOW_H = 2.0
+INTERVALS_PER_HOUR = 4  # predicted demand is per 15 minutes
+
+
+def _rides_per_hour(zone_row: dict) -> float:
+    """Rides per hour one driver can expect in a zone, capped by the driver's own capacity."""
+    hourly_demand = zone_row["predicted_demand"] * INTERVALS_PER_HOUR
+    return min(TRIPS_PER_DRIVER_PER_HOUR, hourly_demand / max(1, zone_row["available_before"]))
+
+
+def _build_plan(db: Session | None, hour: float, scenario: str, max_km: float | None) -> dict:
+    """Forecast demand for the scenario slot and plan moves. Shared by GET /reposition endpoints."""
+    zones, _, drivers, events, road_graph = _load_validated_data(db)
 
     try:
         ml_demand = ml_service.predict_zones_for_hour(
             db=db, hour=hour, scenario=scenario, persist=db is not None
         )
+        slot_time = ml_service.scenario_datetime(db, hour)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"ML demand prediction failed: {exc}",
         ) from exc
 
-    now_ist = datetime.now(IST)
     predictions = [
         PredictionRecord(
             zone_id=z.zone_id,
             predicted_demand=float(ml_demand.get(z.zone_id, 0)),
-            timestamp=now_ist,
+            timestamp=slot_time,
             event_influence=(scenario == "event"),
         )
         for z in zones
     ]
-
     result = generate_recommendations(
         zones=zones,
         predictions=predictions,
         drivers=drivers,
-        events=events if scenario == "event" else [],
+        events=active_events_at(events, slot_time) if scenario == "event" else [],
         road_graph=road_graph,
+        reference_time=slot_time,
+        max_travel_distance_km=max_km,
     )
 
-    states = build_zone_states(zones=zones, predictions=predictions, drivers=drivers)
-    zone_by_name = {z.name: z for z in zones}
+    rows = {row["zone_id"]: row for row in result["zones"]}
     moves: list[dict] = []
     for rec in result["recommendations"]:
-        from_zone = zone_by_name.get(rec["from_zone"])
-        to_zone = zone_by_name.get(rec["to_zone"])
-        from_id = from_zone.zone_id if from_zone else rec["from_zone"]
-        to_id = to_zone.zone_id if to_zone else rec["to_zone"]
+        from_row, to_row = rows[rec["from_zone_id"]], rows[rec["to_zone_id"]]
         km_val = float(rec["estimated_distance_km"])
-        travel_min = int(round((km_val / 22.0) * 60))
-        to_state = states.get(to_id)
-        from_state = states.get(from_id)
-        dest_short = max(0, to_state.required_drivers - to_state.available_drivers) if to_state else 0
-        expected_rides = round(max(0.0, 2.0 - km_val / 22.0) * 2.0, 1)
-        earnings = int(round(expected_rides * 180))
-        cost = int(round(km_val * 5))
+        travel_h = km_val / SPEED_KMPH
+        expected_rides = round(_rides_per_hour(to_row) * max(0.0, EARNING_WINDOW_H - travel_h), 1)
+        earnings = int(round(expected_rides * FARE_INR))
+        cost = int(round(km_val * COST_PER_KM_INR))
+        stay = int(round(_rides_per_hour(from_row) * EARNING_WINDOW_H * FARE_INR))
         moves.append(
             {
                 "driverId": rec["driver_id"],
-                "from": from_id,
-                "to": to_id,
+                "from": rec["from_zone_id"],
+                "to": rec["to_zone_id"],
                 "km": km_val,
-                "travelMin": travel_min,
+                "travelMin": int(round(travel_h * 60)),
                 "reason": rec["reason"],
-                "lat": from_zone.latitude if from_zone else 12.9716,
-                "lng": from_zone.longitude if from_zone else 77.5946,
-                "driversNeeded": dest_short,
-                "destShort": dest_short,
+                "lat": from_row["latitude"],
+                "lng": from_row["longitude"],
+                "driversNeeded": max(0, -to_row["gap_before"]),
+                "destShort": max(0, -to_row["gap_before"]),
                 "expectedRides": expected_rides,
                 "earnings": earnings,
                 "cost": cost,
-                "stayEarnings": 360,
-                "netGain": earnings - cost - 360,
-                "willingness": 75,
-                "sourceAvailable": from_state.available_drivers if from_state else 0,
-                "sourceNeeded": from_state.required_drivers if from_state else 0,
-                "sourceReserve": int(math.ceil((from_state.required_drivers if from_state else 0) * 0.1)),
-                "sourceSpare": max(0, (from_state.net_balance if from_state else 0)),
+                "stayEarnings": stay,
+                "netGain": earnings - cost - stay,
+                "willing": True,  # only drivers who opted in are ever moved
+                "willingness": None,  # the data holds a yes/no flag, not a likelihood score
+                "sourceAvailable": from_row["available_before"],
+                "sourceNeeded": from_row["required_drivers"],
+                "sourceReserve": 0,  # no reserve is held back: a zone gives up everything above its need
+                "sourceSpare": max(0, from_row["gap_before"] - from_row["unwilling_spare"]),
             }
         )
-    return moves
+    return {
+        "moves": moves,
+        "zones": result["zones"],
+        "remaining_shortages": result["remaining_shortages"],
+        "max_distance_km": max_km,
+        "slot_time": slot_time.isoformat(),
+        "mode": "replay",
+    }
+
+
+def _resolve_max_km(max_distance_km: float | None) -> float | None:
+    return max_distance_km if max_distance_km is not None else DEFAULT_MAX_REPOSITION_KM
+
+
+@app.get("/reposition", tags=["Repositioning"])
+def get_reposition_moves(
+    hour: float = Query(default=18.0, description="Decimal hour for demand forecast"),
+    scenario: str = Query(default="event", description="'normal' or 'event'"),
+    max_distance_km: float | None = Query(default=None, gt=0.0, description="Longest single move"),
+    db: Session | None = Depends(get_optional_db),
+) -> list[dict]:
+    """Run ML demand prediction + min-cost-flow repositioning; return the moves."""
+    return _build_plan(db, hour, scenario, _resolve_max_km(max_distance_km))["moves"]
+
+
+@app.get("/reposition/plan", tags=["Repositioning"])
+def get_reposition_plan(
+    hour: float = Query(default=18.0, description="Decimal hour for demand forecast"),
+    scenario: str = Query(default="event", description="'normal' or 'event'"),
+    max_distance_km: float | None = Query(default=None, gt=0.0, description="Longest single move"),
+    db: Session | None = Depends(get_optional_db),
+) -> dict:
+    """Moves plus per-zone supply before and after, so clients show the backend's numbers."""
+    return _build_plan(db, hour, scenario, _resolve_max_km(max_distance_km))
 
 
 @app.post("/reposition", response_model=RepositionResponse, tags=["Repositioning"])
@@ -423,7 +467,7 @@ def run_reposition(
             road_graph=road_graph,
             weights=weights,
             reference_time=reference_time,
-            max_travel_distance_km=max_distance_km,
+            max_travel_distance_km=_resolve_max_km(max_distance_km),
             demand_includes_event=demand_includes_event,
         )
     except ValueError as exc:

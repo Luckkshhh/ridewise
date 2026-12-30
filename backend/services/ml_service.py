@@ -320,6 +320,22 @@ def _lookup_lag(series: pd.Series, ts: pd.Timestamp, steps: int, fallback: float
     return float(fallback)
 
 
+def _scenario_slot(ctx: dict[str, Any], hour: float) -> tuple[int, int, pd.Timestamp]:
+    """Map a decimal hour to the 15-minute slot on the replay date (last date in the data)."""
+    whole_hour = int(hour) % 24
+    minute = int(round((hour - int(hour)) * 60))
+    minute = (minute // 15) * 15
+    if minute >= 60:
+        minute = 45
+    return whole_hour, minute, pd.Timestamp(f"{ctx['latest_date']} {whole_hour:02d}:{minute:02d}:00")
+
+
+def scenario_datetime(db: Session | None, hour: float) -> datetime:
+    """IST datetime the forecast for `hour` refers to. Use it as the reference time for events."""
+    ts = _scenario_slot(_load_ml_context(db), hour)[2]
+    return ts.to_pydatetime().replace(tzinfo=IST)
+
+
 def _predict_from_context(
     ctx: dict[str, Any],
     hour: float,
@@ -330,13 +346,7 @@ def _predict_from_context(
     zone_to_code = bundle["zone_to_code"]
     feature_cols = bundle.get("feature_columns", FEATURE_COLUMNS)
 
-    whole_hour = int(hour) % 24
-    minute = int(round((hour - int(hour)) * 60))
-    minute = (minute // 15) * 15
-    if minute >= 60:
-        minute = 45
-
-    ts = pd.Timestamp(f"{ctx['latest_date']} {whole_hour:02d}:{minute:02d}:00")
+    whole_hour, minute, ts = _scenario_slot(ctx, hour)
     ts_aware = ts.to_pydatetime().replace(tzinfo=IST)
     day_of_week = int(ts.dayofweek)
     is_weekend = int(day_of_week >= 5)
@@ -455,7 +465,8 @@ def predict_for_frontend(
         z_preds, _ = _predict_from_context(ctx, hour=h, scenario=scenario)
         trend.append({"hour": round(h, 2), "demand": sum(z_preds.values())})
         h += step_h
-    return {"demand": demand, "trend": trend}
+    # The forecast replays a recorded day: lags come from real recent demand on that date.
+    return {"demand": demand, "trend": trend, "mode": "replay", "replay_date": ctx["latest_date"]}
 
 
 def get_model_performance(db: Session | None) -> dict[str, Any]:

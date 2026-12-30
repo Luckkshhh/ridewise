@@ -250,7 +250,7 @@ class TestSupplyDemandAndAllocation:
         assert result["recommendations"] == []
         assert result["unfulfilled_driver_requirements"] == 2
         assert result["remaining_shortages"] == [
-            {"zone_id": "Z1", "zone_name": "ZoneOne", "missing_drivers": 2}
+            {"zone_id": "Z1", "zone_name": "ZoneOne", "missing_drivers": 2, "reason": "no zone has spare drivers"}
         ]
 
     def test_no_available_drivers(self) -> None:
@@ -478,8 +478,8 @@ class TestEventAwarePriorityScoring:
     def test_identify_helpers_and_default_dataset_is_deterministic(self) -> None:
         zones, preds, drivers, events, graph = DataService().load_all()
         states = build_zone_states(zones, preds, drivers)
-        assert len(identify_shortage_zones(states)) == 3
-        assert len(identify_surplus_zones(states)) == 6
+        assert len(identify_shortage_zones(states)) == 8
+        assert len(identify_surplus_zones(states)) == 10
 
         run_a = generate_recommendations(zones, preds, drivers, events, road_graph=graph)
         run_b = generate_recommendations(zones, preds, drivers, events, road_graph=graph)

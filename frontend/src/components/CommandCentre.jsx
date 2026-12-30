@@ -27,7 +27,7 @@ export default function CommandCentre({ cc }) {
   const rows = [[tc('cmpUnserved'), uns(B), uns(A)], [tc('cmpUtil'), util(B) + '%', util(A) + '%'], [tc('cmpDist'), '0 km', km.toFixed(1) + ' km'],
     [tc('cmpCost'), inr(0), cost == null ? tc('na') : inr(cost)], [tc('cmpWait'), tc('cmpNM'), tc('cmpNM')]]
   return <>
-    <section className="panel banner"><span><b>{tc('window')}:</b> {fmt(sim.hour)} to {fmt(sim.hour + 0.5)}</span><span className={`badge ${scenario === 'event' ? 'high' : 'medium'}`}>{tc(scenario === 'event' ? 'scEvent' : 'scNormal')}</span>
+    <section className="panel banner"><span><b>{tc('window')}:</b> {fmt(sim.hour)} to {fmt(sim.hour + (sim.windowH ?? 0.5))}</span><span className={`badge ${scenario === 'event' ? 'high' : 'medium'}`}>{tc(scenario === 'event' ? 'scEvent' : 'scNormal')}</span>
       <span className="grow" />{pending && <span className="muted">{tc('updating')}</span>}<span className={`badge ${live ? 'high' : 'medium'}`}>{live ? tc('liveApi') : tc('simulated')}</span>
       <span className="muted">{tc('updated', { t: at.toLocaleTimeString() })}</span><button onClick={cc.onRefresh}>{tc('refresh')}</button></section>
     <section className="panel strip">{strip.map(([l, v, s]) => <div key={l}><span>{l}</span><strong className={typeof v === 'string' ? 'sm' : ''}>{v}</strong><small>{s}</small></div>)}</section>

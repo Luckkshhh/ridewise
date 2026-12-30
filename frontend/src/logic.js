@@ -6,13 +6,14 @@ export const WINDOW_H = 2      // earning window after the move, in hours
 export const MIN_WILLINGNESS = 40 // drivers below this are never asked to move
 export const RESERVE = 0.1        // share of a zone's need that stays in reserve
 export const MAX_MOVE_KM = 30
-export const req30 = z => Math.ceil(z.demand / TRIPS_PER_DRIVER) // requests in the next 30 min: hourly rate / 2, and one driver serves 1 per 30 min
+export const req30 = z => z.needed ?? Math.ceil(z.demand / TRIPS_PER_DRIVER) // requests in the next 30 min: hourly rate / 2, and one driver serves 1 per 30 min
 export const fmt = h => `${String(Math.floor(h)).padStart(2, '0')}:${String(Math.round((h % 1) * 60)).padStart(2, '0')}`
-export function zoneStats(zones, drivers, demand) {
+// `needs` (zone id -> drivers needed) comes from the backend in live mode; without it the mock rules apply.
+export function zoneStats(zones, drivers, demand, needs) {
   return zones.map(z => {
     const available = drivers.filter(d => d.zone === z.id && d.status === 'available').length
-    const d = demand[z.id] ?? 0, needed = Math.ceil(d / TRIPS_PER_DRIVER), gap = available - needed
-    return { ...z, demand: d, available, needed, gap, status: gap < -2 ? 'shortage' : gap > 2 ? 'surplus' : 'balanced' }
+    const d = demand[z.id] ?? 0, needed = needs ? needs[z.id] ?? 0 : Math.ceil(d / TRIPS_PER_DRIVER), gap = available - needed
+    return { ...z, demand: d, available, needed, gap, status: needs ? (gap < 0 ? 'shortage' : gap > 0 ? 'surplus' : 'balanced') : gap < -2 ? 'shortage' : gap > 2 ? 'surplus' : 'balanced' }
   })
 }
 export const km = (a, b) => { // straight line x 1.3 as a road estimate

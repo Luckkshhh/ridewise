@@ -170,6 +170,7 @@ def test_post_reposition_returns_valid_recommendations_without_mutating_drivers(
         "recommendations",
         "remaining_shortages",
         "unfulfilled_driver_requirements",
+        "zones",
     }
     assert data["total_recommendations"] == len(data["recommendations"])
     assert data["total_recommendations"] > 0
@@ -180,6 +181,8 @@ def test_post_reposition_returns_valid_recommendations_without_mutating_drivers(
             "driver_id",
             "from_zone",
             "to_zone",
+            "from_zone_id",
+            "to_zone_id",
             "reason",
             "estimated_distance_km",
             "priority_score",

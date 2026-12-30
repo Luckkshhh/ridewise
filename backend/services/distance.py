@@ -14,31 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Mapping
 
-# Simulated illustrative road links (in km) connecting the 10 core Bengaluru zones.
-# Distances are approximate corridor estimates, not exact real-world road routing.
-DEFAULT_ROAD_EDGES: list[tuple[str, str, float]] = [
-    ("Z01", "Z03", 4.2),   # Chinnaswamy Stadium <-> Palace Grounds
-    ("Z01", "Z08", 5.8),   # Chinnaswamy Stadium <-> Indiranagar
-    ("Z01", "Z06", 7.1),   # Chinnaswamy Stadium <-> Koramangala
-    ("Z01", "Z09", 7.5),   # Chinnaswamy Stadium <-> Jayanagar
-    ("Z02", "Z03", 15.8),  # BIEC <-> Palace Grounds
-    ("Z02", "Z04", 18.6),  # BIEC <-> Manyata Tech Park
-    ("Z03", "Z04", 8.4),   # Palace Grounds <-> Manyata Tech Park
-    ("Z03", "Z08", 8.9),   # Palace Grounds <-> Indiranagar
-    ("Z04", "Z08", 11.2),  # Manyata Tech Park <-> Indiranagar
-    ("Z04", "Z10", 14.5),  # Manyata Tech Park <-> Marathahalli
-    ("Z05", "Z10", 7.3),   # Whitefield <-> Marathahalli
-    ("Z05", "Z08", 14.8),  # Whitefield <-> Indiranagar
-    ("Z06", "Z08", 5.5),   # Koramangala <-> Indiranagar
-    ("Z06", "Z09", 4.6),   # Koramangala <-> Jayanagar
-    ("Z06", "Z07", 14.2),  # Koramangala <-> Electronic City
-    ("Z06", "Z10", 10.4),  # Koramangala <-> Marathahalli
-    ("Z07", "Z09", 15.9),  # Electronic City <-> Jayanagar
-    ("Z07", "Z10", 18.7),  # Electronic City <-> Marathahalli
-    ("Z08", "Z10", 7.9),   # Indiranagar <-> Marathahalli
-]
-
-
 @dataclass(frozen=True)
 class ShortestPathResult:
     """Result of a Dijkstra shortest-path query."""
@@ -242,9 +217,40 @@ class RoadGraph:
         }
 
 
-def build_default_road_graph(zone_ids: Iterable[str] | None = None) -> RoadGraph:
-    """Create the default simulated Bengaluru road graph."""
-    return RoadGraph.from_edges(DEFAULT_ROAD_EDGES, nodes=zone_ids, bidirectional=True)
+ROAD_FACTOR = 1.3  # road km per straight-line km (the frontend map uses the same estimate)
+NEAREST_NEIGHBOURS = 4
+
+
+def build_zone_road_graph(zones: Iterable[object]) -> RoadGraph:
+    """Build a connected road graph from zone coordinates.
+
+    Each zone is linked to its nearest neighbours (edge = straight line x ROAD_FACTOR),
+    then the closest pair across any remaining separate parts is linked, so every zone is
+    reachable. Zones need `zone_id`, `latitude` and `longitude`. Replace with an OSM export
+    through `RoadGraph.from_json_file` when real road data exists.
+    """
+    zs = list(zones)
+    graph = RoadGraph.from_edges([], nodes=[z.zone_id for z in zs])
+
+    def road_km(a: object, b: object) -> float:
+        return max(0.01, haversine_km(a.latitude, a.longitude, b.latitude, b.longitude) * ROAD_FACTOR)
+
+    for z in zs:
+        nearest = sorted((o for o in zs if o.zone_id != z.zone_id), key=lambda o: (road_km(z, o), o.zone_id))
+        for o in nearest[:NEAREST_NEIGHBOURS]:
+            graph.add_edge(z.zone_id, o.zone_id, road_km(z, o))
+
+    by_id = {z.zone_id: z for z in zs}
+    while zs:
+        seen = set(graph.all_shortest_distances_from(zs[0].zone_id))
+        if len(seen) == len(zs):
+            break
+        a, b = min(
+            ((by_id[x], by_id[y]) for x in seen for y in by_id if y not in seen),
+            key=lambda p: (road_km(*p), p[0].zone_id, p[1].zone_id),
+        )
+        graph.add_edge(a.zone_id, b.zone_id, road_km(a, b))
+    return graph
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

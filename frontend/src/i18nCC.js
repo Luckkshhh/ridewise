@@ -44,5 +44,6 @@ const D = {
   cmpWait: ['Waiting time', 'ಕಾಯುವ ಸಮಯ'], cmpNM: ['Not measured', 'ಅಳೆಯಲಾಗಿಲ್ಲ'],
   cmpNote: ['Estimates come from the forecast and driver counts. Waiting time is not simulated or measured, so no improvement is claimed. Cost comes from the backend\'s cost field.', 'ಅಂದಾಜುಗಳು ಮುನ್ಸೂಚನೆ ಮತ್ತು ಚಾಲಕರ ಸಂಖ್ಯೆಯಿಂದ ಬಂದಿವೆ. ಕಾಯುವ ಸಮಯವನ್ನು ಅನುಕರಿಸಿಲ್ಲ ಅಥವಾ ಅಳೆದಿಲ್ಲ, ಆದ್ದರಿಂದ ಯಾವುದೇ ಸುಧಾರಣೆಯ ಹಕ್ಕು ಇಲ್ಲ. ವೆಚ್ಚ ಬ್ಯಾಕೆಂಡ್‌ನ cost ಕ್ಷೇತ್ರದಿಂದ ಬರುತ್ತದೆ.'],
 }
-export const makeTC = lang => { const i = lang === 'kn' ? 1 : 0; return (k, v = {}) => (D[k]?.[i] ?? D[k]?.[0] ?? k).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? '') }
+// `win` is the forecast window in minutes; the labels are written for 30 and show the live 15 instead.
+export const makeTC = (lang, win = 30) => { const i = lang === 'kn' ? 1 : 0; return (k, v = {}) => (D[k]?.[i] ?? D[k]?.[0] ?? k).replace(/\b30\b/g, win).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? '') }
 export const CC = D
