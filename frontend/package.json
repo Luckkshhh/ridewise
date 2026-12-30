@@ -1,0 +1,24 @@
+{
+ "name": "ridewise-frontend",
+ "private": true,
+ "type": "module",
+ "scripts": {
+  "dev": "vite",
+  "build": "vite build",
+  "preview": "vite preview",
+  "test": "node --test tests/profit.test.js tests/i18n.test.js tests/allocation.test.js tests/i18nCC.test.js",
+  "test:ui": "node tests/ui-smoke.mjs"
+ },
+ "dependencies": {
+  "react": "18.3.1",
+  "react-dom": "18.3.1",
+  "leaflet": "1.9.4",
+  "react-leaflet": "4.2.1",
+  "recharts": "2.15.0"
+ },
+ "devDependencies": {
+  "vite": "5.4.11",
+  "@vitejs/plugin-react": "4.3.4",
+  "jsdom": "25.0.1"
+ }
+}
