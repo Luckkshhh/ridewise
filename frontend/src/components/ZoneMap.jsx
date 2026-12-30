@@ -1,5 +1,6 @@
-import { useRef } from 'react'
-import { MapContainer, TileLayer, Polygon, Polyline, CircleMarker, Tooltip, useMap } from 'react-leaflet'
+import { useEffect, useRef, useState } from 'react'
+import L from 'leaflet'
+import { MapContainer, TileLayer, Polygon, Polyline, Marker, CircleMarker, Tooltip, useMap } from 'react-leaflet'
 import { req30, fmt } from '../logic'
 export const STATUS = { shortage: '#D95C5C', surplus: '#2E9E6B', balanced: '#E3A33B' }
 export const ROUTE = '#2F6BDB'
@@ -10,16 +11,39 @@ const Grab = ({ onMap }) => { onMap(useMap()); return null }
 export const short = n => n.split(' (')[0]
 export const win = sim => `${fmt(sim.hour)} to ${fmt(sim.hour + (sim.windowH ?? 0.5))}`
 
-export default function ZoneMap({ stats, moves, selZone, onZone, selMove, onMove, height = 460 }) {
-  const mapRef = useRef(null), byId = Object.fromEntries(stats.map(z => [z.id, z]))
+const PLAY_MS = 3500, ease = t => t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2
+const carIcon = n => L.divIcon({ className: 'car-icon', iconSize: [40, 28], iconAnchor: [20, 14], html: `<span class="car-glyph">&#128663;</span><b class="car-n">${n}</b>` })
+
+// `beforeStats` (optional): when given, `stats` is the 'after' state and the Play button animates before -> after.
+export default function ZoneMap({ stats: afterStats, beforeStats, moves, selZone, onZone, selMove, onMove, height = 460 }) {
+  const mapRef = useRef(null), carRefs = useRef({}), [playing, setPlaying] = useState(false)
+  const reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+  const canPlay = !!beforeStats && moves.length > 0
+  // Stop cleanly whenever the moves or zone values change (tab, time or scenario).
+  const sig = JSON.stringify([moves.map(m => [m.driverId, m.from, m.to]), afterStats.map(z => [z.id, z.gap, z.status]), !!beforeStats])
+  useEffect(() => { setPlaying(false) }, [sig])
+  const stats = playing ? beforeStats : afterStats, byId = Object.fromEntries(stats.map(z => [z.id, z])), ends = Object.fromEntries(afterStats.map(z => [z.id, z]))
   const bounds = stats.flatMap(zonePolygon), sm = moves.find(m => m.driverId === selMove)
   const flows = Object.values(moves.reduce((a, m) => { const k = m.from + '>' + m.to; a[k] = a[k] || { from: m.from, to: m.to, n: 0, km: 0 }; a[k].n++; a[k].km += m.km; return a }, {}))
+  const cars = flows.filter(f => ends[f.from] && ends[f.to])
+  useEffect(() => {
+    if (!playing) return
+    let raf = 0, t0 = 0
+    const step = now => {
+      t0 = t0 || now
+      const p = Math.min(1, (now - t0) / PLAY_MS), e = ease(p)
+      cars.forEach(f => { const a = ends[f.from], b = ends[f.to]; carRefs.current[f.from + '>' + f.to]?.setLatLng([a.lat + (b.lat - a.lat) * e, a.lng + (b.lng - a.lng) * e]) })
+      if (p < 1) raf = requestAnimationFrame(step); else setPlaying(false) // arrival: zones switch to the 'after' values
+    }
+    raf = requestAnimationFrame(step)
+    return () => cancelAnimationFrame(raf)
+  }, [playing])
   const active = z => z.id === selZone || (sm && (sm.from === z.id || sm.to === z.id))
   return <section className="panel">
     <div className="toolbar"><div className="legend">
       {Object.entries(STATUS).map(([k, c]) => <span key={k}><i style={{ background: c }} />{k}</span>)}
       <span><i style={{ background: ROUTE }} />recommended route (thicker means more drivers)</span></div>
-      <button onClick={() => mapRef.current?.fitBounds(bounds, { padding: [20, 20] })}>Reset map</button></div>
+      <span>{canPlay && <button className="primary" disabled={playing || reduced} title={reduced ? 'Animation is off because reduced motion is on' : undefined} onClick={() => setPlaying(true)}>{playing ? 'Playing...' : 'Play repositioning'}</button>} <button onClick={() => mapRef.current?.fitBounds(bounds, { padding: [20, 20] })}>Reset map</button></span></div>
     <MapContainer bounds={bounds} boundsOptions={{ padding: [20, 20] }} className="map" style={{ height }}>
       <Grab onMap={m => { mapRef.current = m }} />
       <TileLayer url="https://tile.openstreetmap.org/{z}/{x}/{y}.png" attribution="&copy; OpenStreetMap contributors" />
@@ -31,6 +55,8 @@ export default function ZoneMap({ stats, moves, selZone, onZone, selMove, onMove
           <Polyline positions={[[a.lat, a.lng], [b.lat, b.lng]]} pathOptions={{ color: ROUTE, weight: 2 + Math.min(8, f.n / 2), opacity: sm ? 0.2 : 0.75 }}>
             <Tooltip sticky>{f.n} drivers, {short(a.name)} to {short(b.name)}, average {(f.km / f.n).toFixed(1)} km</Tooltip></Polyline>
           <CircleMarker center={[b.lat, b.lng]} radius={5} pathOptions={{ color: ROUTE, fillColor: ROUTE, fillOpacity: 1, opacity: sm ? 0.2 : 1 }} interactive={false} /></span> })}
+      {playing && cars.map(f => <Marker key={f.from + '>' + f.to} position={[ends[f.from].lat, ends[f.from].lng]} icon={carIcon(f.n)} interactive={false} keyboard={false}
+        ref={r => { if (r) carRefs.current[f.from + '>' + f.to] = r }} />)}
       {sm && byId[sm.to] && <>
         <Polyline positions={[[sm.lat, sm.lng], [byId[sm.to].lat, byId[sm.to].lng]]} pathOptions={{ color: ROUTE, weight: 5 }}>
           <Tooltip sticky>{sm.driverId}: {sm.km} km, about {sm.travelMin} min</Tooltip></Polyline>

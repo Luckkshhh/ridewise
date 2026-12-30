@@ -60,6 +60,7 @@ from services.db_service import (
 )
 from services.distance import RoadGraph
 from services import ml_service
+from services.demo_fleet import DEMO_PREFIX, make_demo_fleet
 from services.ws_manager import ws_manager
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -219,17 +220,21 @@ def get_predictions(
     hour: float | None = Query(default=None, description="Decimal hour for ML forecast"),
     scenario: str | None = Query(default=None, description="'normal' or 'event'"),
     interval: int | None = Query(default=None, description="Trend interval in minutes"),
+    ahead_minutes: int = Query(default=0, description="Plan-ahead: 0, 15 or 30. Uses the no-lag model and saves nothing"),
+    demo: bool = Query(default=False, description="Demo scenario: predictions are not saved"),
     db: Session | None = Depends(get_optional_db),
 ):
     """Return zone-level 15-minute demand predictions (ML-backed when hour/scenario given)."""
     if hour is not None or scenario is not None or interval is not None:
+        nolag = _check_ahead(ahead_minutes) > 0
         try:
             return ml_service.predict_for_frontend(
                 db=db,
                 hour=hour if hour is not None else 18.0,
                 scenario=scenario or "event",
                 interval_minutes=interval if interval is not None else 60,
-                persist=db is not None,
+                persist=db is not None and not demo,
+                nolag=nolag,
             )
         except Exception as exc:
             raise HTTPException(
@@ -302,13 +307,40 @@ def _rides_per_hour(zone_row: dict) -> float:
     return min(TRIPS_PER_DRIVER_PER_HOUR, hourly_demand / max(1, zone_row["available_before"]))
 
 
-def _build_plan(db: Session | None, hour: float, scenario: str, max_km: float | None) -> dict:
-    """Forecast demand for the scenario slot and plan moves. Shared by GET /reposition endpoints."""
+AHEAD_CHOICES = (0, 15, 30)
+
+
+def _check_ahead(ahead_minutes: int) -> int:
+    if ahead_minutes not in AHEAD_CHOICES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"ahead_minutes must be one of {list(AHEAD_CHOICES)}",
+        )
+    return ahead_minutes
+
+
+def _build_plan(
+    db: Session | None,
+    hour: float,
+    scenario: str,
+    max_km: float | None,
+    ahead_minutes: int = 0,
+    demo: bool = False,
+) -> dict:
+    """Forecast demand for the scenario slot and plan moves. Shared by GET /reposition endpoints.
+
+    `hour` is the start of the demand window. With `ahead_minutes` > 0 the plan is made that many
+    minutes earlier: the forecast uses the no-lag model (no demand from after the planning time)
+    and a move is allowed only if its estimated travel time fits before the window starts, on top
+    of the usual distance limit. With `demo` the fleet is a seeded in-memory fleet and nothing
+    (fleet, predictions) is saved.
+    """
+    _check_ahead(ahead_minutes)
     zones, _, drivers, events, road_graph = _load_validated_data(db)
 
     try:
         ml_demand = ml_service.predict_zones_for_hour(
-            db=db, hour=hour, scenario=scenario, persist=db is not None
+            db=db, hour=hour, scenario=scenario, persist=db is not None and not demo, nolag=ahead_minutes > 0
         )
         slot_time = ml_service.scenario_datetime(db, hour)
     except Exception as exc:
@@ -326,6 +358,11 @@ def _build_plan(db: Session | None, hour: float, scenario: str, max_km: float | 
         )
         for z in zones
     ]
+    if demo:
+        need = sum(s.required_drivers for s in build_zone_states(zones, predictions, drivers=[]).values())
+        drivers = make_demo_fleet([z.zone_id for z in zones], need)
+    reach_km = SPEED_KMPH * ahead_minutes / 60.0 if ahead_minutes else None  # farthest a driver can get in time
+    limit_km = max_km if reach_km is None else reach_km if max_km is None else min(max_km, reach_km)
     result = generate_recommendations(
         zones=zones,
         predictions=predictions,
@@ -333,7 +370,7 @@ def _build_plan(db: Session | None, hour: float, scenario: str, max_km: float | 
         events=active_events_at(events, slot_time) if scenario == "event" else [],
         road_graph=road_graph,
         reference_time=slot_time,
-        max_travel_distance_km=max_km,
+        max_travel_distance_km=limit_km,
     )
 
     rows = {row["zone_id"]: row for row in result["zones"]}
@@ -371,14 +408,27 @@ def _build_plan(db: Session | None, hour: float, scenario: str, max_km: float | 
                 "sourceSpare": max(0, from_row["gap_before"] - from_row["unwilling_spare"]),
             }
         )
-    return {
+    unmet = lambda key: sum(max(0, -row[key]) for row in result["zones"])  # requests the free drivers cannot serve
+    plan = {
         "moves": moves,
         "zones": result["zones"],
         "remaining_shortages": result["remaining_shortages"],
-        "max_distance_km": max_km,
+        "max_distance_km": limit_km,
         "slot_time": slot_time.isoformat(),
         "mode": "replay",
+        "ahead_minutes": ahead_minutes,
+        "demo": demo,
+        "unmet_before": unmet("gap_before"),
+        "unmet_after": unmet("gap_after"),
+        "forecast": ml_service.nolag_model_info() if ahead_minutes else {"model": ml_service.get_model_name()},
     }
+    if demo:
+        at = {z.zone_id: z for z in zones}
+        plan["drivers"] = [
+            {"id": d.driver_id, "zone": d.current_zone, "lat": at[d.current_zone].latitude, "lng": at[d.current_zone].longitude, "status": "available"}
+            for d in drivers
+        ]
+    return plan
 
 
 def _resolve_max_km(max_distance_km: float | None) -> float | None:
@@ -390,10 +440,12 @@ def get_reposition_moves(
     hour: float = Query(default=18.0, description="Decimal hour for demand forecast"),
     scenario: str = Query(default="event", description="'normal' or 'event'"),
     max_distance_km: float | None = Query(default=None, gt=0.0, description="Longest single move"),
+    ahead_minutes: int = Query(default=0, description="Plan this many minutes before the window: 0, 15 or 30"),
+    demo: bool = Query(default=False, description="Use a seeded in-memory demo fleet; nothing is saved"),
     db: Session | None = Depends(get_optional_db),
 ) -> list[dict]:
     """Run ML demand prediction + min-cost-flow repositioning; return the moves."""
-    return _build_plan(db, hour, scenario, _resolve_max_km(max_distance_km))["moves"]
+    return _build_plan(db, hour, scenario, _resolve_max_km(max_distance_km), ahead_minutes, demo)["moves"]
 
 
 @app.get("/reposition/plan", tags=["Repositioning"])
@@ -401,10 +453,12 @@ def get_reposition_plan(
     hour: float = Query(default=18.0, description="Decimal hour for demand forecast"),
     scenario: str = Query(default="event", description="'normal' or 'event'"),
     max_distance_km: float | None = Query(default=None, gt=0.0, description="Longest single move"),
+    ahead_minutes: int = Query(default=0, description="Plan this many minutes before the window: 0, 15 or 30"),
+    demo: bool = Query(default=False, description="Use a seeded in-memory demo fleet; nothing is saved"),
     db: Session | None = Depends(get_optional_db),
 ) -> dict:
     """Moves plus per-zone supply before and after, so clients show the backend's numbers."""
-    return _build_plan(db, hour, scenario, _resolve_max_km(max_distance_km))
+    return _build_plan(db, hour, scenario, _resolve_max_km(max_distance_km), ahead_minutes, demo)
 
 
 @app.post("/reposition", response_model=RepositionResponse, tags=["Repositioning"])
@@ -765,6 +819,8 @@ def post_driver_response(
     db: Session | None = Depends(get_optional_db),
 ) -> dict[str, str | None]:
     """Persist a driver's accept/decline/completed response in PostgreSQL."""
+    if driver_id.startswith(DEMO_PREFIX):  # demo drivers are never stored
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Demo drivers are not stored")
     if db is None:
         return {"status": payload.status, "to": payload.to}
     try:

@@ -15,7 +15,7 @@ function ZoneTable({ cc }) {
     <tbody>{cc.before.map(z => <tr key={z.id} className="click" onClick={() => cc.setSelZone(z.id)}><td>{z.name}</td><td>{req30(z)}</td><td>{z.available}</td><td>{sg(z.gap)}</td><td><Zs s={z.status} /></td></tr>)}</tbody></table>
     <Note sim={cc.sim} live={cc.live} /></section>
 }
-const Map2 = ({ cc, height, stats = cc.before, moves = cc.moves }) => <ZoneMap stats={stats} moves={moves} selZone={cc.selZone} onZone={cc.setSelZone} selMove={cc.selMove} onMove={cc.setSelMove} height={height} />
+const Map2 = ({ cc, height, stats = cc.before, beforeStats, moves = cc.moves }) => <ZoneMap stats={stats} beforeStats={beforeStats} moves={moves} selZone={cc.selZone} onZone={cc.setSelZone} selMove={cc.selMove} onMove={cc.setSelMove} height={height} />
 const Detail = ({ cc }) => { const m = cc.moves.find(x => x.driverId === cc.selMove), z = cc.before.find(x => x.id === cc.selZone)
   return m ? <MoveInfo m={m} B={cc.before} A={cc.after} zoneName={cc.zoneName} status={cc.status(m.driverId)} sim={cc.sim} />
     : z ? <ZoneInfo z={z} moves={cc.moves} zoneName={cc.zoneName} /> : <section className="panel"><p>Click a zone, or a driver in Driver Allocation, to see the details.</p></section> }
@@ -45,12 +45,12 @@ export function Simulation({ cc }) {
   const imb = s => sum(s, z => Math.abs(z.gap)), n = (s, k) => s.filter(z => z.status === k).length, ok = imb(A) < imb(B)
   const left = (k) => A.filter(z => z.status === k).map(z => `${z.name} (${sg(z.gap)})${k === 'shortage' && z.reason ? `: ${z.reason}` : ''}`).join('; ') || 'none'
   return <><div className="metrics">{[['Movements simulated', moves.length, 'All recommended moves applied'], ['Shortage zones', `${n(B, 'shortage')} → ${n(A, 'shortage')}`, 'Before → after'],
-      ['Surplus zones', `${n(B, 'surplus')} → ${n(A, 'surplus')}`, 'Before → after'], ['Total imbalance', `${imb(B)} → ${imb(A)}`, 'Sum of gaps across zones, in drivers']]
+      ['Surplus zones', `${n(B, 'surplus')} → ${n(A, 'surplus')}`, 'Before → after'], ['Total imbalance', `${imb(B)} → ${imb(A)}`, 'Sum of gaps across zones, in drivers'], ...(cc.demo ? [['Unmet requests (demo, estimate)', `${cc.unmetBefore} to ${cc.unmetAfter}`, 'Same simulated fleet, without and with repositioning']] : [])]
       .map(([l, v, s]) => <div key={l} className="panel"><span>{l}</span><strong>{v}</strong><small>{s}</small></div>)}</div>
     <p className={ok ? 'notice ok' : 'notice'}>{ok ? 'Improved' : moves.length ? 'Not improved' : 'No change'}: the supply-demand imbalance goes from {imb(B)} to {imb(A)} drivers after {moves.length} movements.
       Still short: {left('shortage')}. Still in surplus: {left('surplus')}.</p>
     <div className="seg">{[['before', 'Before'], ['after', 'After']].map(([k, l]) => <button key={k} className={view === k ? 'on' : ''} onClick={() => setView(k)}>{l} repositioning</button>)}</div>
-    <Map2 cc={cc} height={420} stats={view === 'after' ? A : B} moves={view === 'after' ? moves : []} />
+    <Map2 cc={cc} height={420} stats={view === 'after' ? A : B} beforeStats={view === 'after' ? B : undefined} moves={view === 'after' ? moves : []} />
     <section className="panel"><h2>Free drivers per zone</h2><ResponsiveContainer height={240}><BarChart data={B.map(z => ({ name: z.name.split(' (')[0], Before: z.available, After: Ab[z.id].available, 'Needed': req30(z) }))}>
       <XAxis dataKey="name" fontSize={12} /><YAxis fontSize={12} /><Tooltip /><Legend /><Bar dataKey="Before" fill="#9AA7B8" /><Bar dataKey="After" fill="#2F6BDB" /><Bar dataKey="Needed" fill="#E3A33B" /></BarChart></ResponsiveContainer></section>
     <section className="panel scroll"><table><thead><tr><th>Zone</th><th>Needed</th><th>Free drivers</th><th>Gap</th><th>Status</th></tr></thead><tbody>{B.map(z => <tr key={z.id}><td>{z.name}</td><td>{req30(z)}</td>

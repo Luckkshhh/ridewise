@@ -126,3 +126,5 @@ td.acts{white-space:nowrap}td.acts button{min-height:32px;padding:3px 12px;margi
 @media(max-width:1100px){.cc-grid{grid-template-columns:minmax(0,1fr)}}
 .mappanel input[type=search]{min-width:0;flex:1 1 180px}
 .dhead .brand{display:flex}
+
+.car-icon{background:none;border:0}.car-glyph{font-size:22px;line-height:28px;display:block;text-align:center}.car-n{position:absolute;top:-6px;right:0;min-width:18px;padding:0 4px;border-radius:9px;background:#2F6BDB;color:#fff;font-size:11px;line-height:18px;text-align:center}

@@ -1,0 +1,5 @@
+model,subset,rows,MAE,RMSE,R2,WAPE_pct
+HistGradientBoostingPoisson (no lag features),all,8640,2.9926,4.3402,0.8096,26.52
+HistGradientBoostingPoisson (no lag features),event_nearby,960,5.3846,7.4417,0.5442,34.81
+HistGradientBoostingPoisson (no lag features),normal,7680,2.6936,3.7775,0.8476,25.03
+Baseline_lag_96 (reference),all,8640,4.3119,6.2868,0.6005,38.22

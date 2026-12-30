@@ -129,15 +129,19 @@ export async function postResponse(id, body) {
   if (!res.ok) throw new Error(`/responses returned ${res.status}`)
   return res.json()
 }
-export async function predict({ hour, scenario, interval }) {
-  if (BASE) return get('/predict', { hour, scenario, interval })
+// `ahead` (minutes, 15 or 30) and `demo` are only sent when switched on, so the normal request is unchanged.
+const opts = ({ ahead, demo }) => ({ ...(ahead ? { ahead_minutes: ahead } : {}), ...(demo ? { demo: true } : {}) })
+export async function predict({ hour, scenario, interval, ahead, demo }) {
+  if (BASE) return get('/predict', { hour, scenario, interval, ...opts({ ahead, demo }) })
   const trend = []
   for (let h = 0; h < 24; h += interval / 60) trend.push({ hour: h, demand: mock.demandAt(h, scenario) })
   return { demand: mock.demandAt(hour, scenario), trend }
 }
 // Returns { moves, zones }. `zones` holds the backend's per-zone before/after numbers (null in mock mode).
-export async function reposition({ hour, scenario }) {
-  if (BASE) return get('/reposition/plan', { hour, scenario })
-  return { moves: recommend(mock.zones, mock.drivers, mock.demandAt(hour, scenario)), zones: null }
+// Mock: `drivers` replaces the mock fleet (demo scenario) and `ahead` (minutes) drops moves that cannot arrive in time.
+// Live: the backend does both (`ahead_minutes`, `demo`). It builds the demo fleet in memory and returns it as `drivers`.
+export async function reposition({ hour, scenario, ahead, demo, drivers }) {
+  if (BASE) return get('/reposition/plan', { hour, scenario, ...opts({ ahead, demo }) })
+  return { moves: recommend(mock.zones, drivers ?? mock.drivers, mock.demandAt(hour, scenario), ahead ? { maxTravelMin: ahead } : {}), zones: null }
 }
 export const getModelPerformance = async () => BASE ? get('/model-performance') : mock.modelPerformance()

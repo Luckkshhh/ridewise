@@ -34,14 +34,15 @@ function offer(d, from, to, k) {
 export const willingLabel = w => (w >= 65 ? 'High' : w >= 40 ? 'Medium' : 'Low')
 // Greedy allocation: biggest shortage first; each driver is scored by distance minus willingness/10 (lower is better).
 // A source zone only gives up drivers above its need plus a reserve; a driver is used at most once.
-export function recommend(zones, drivers, demand) {
+// opts.maxTravelMin (optional): skip drivers whose estimated travel time to the destination is longer. Used when planning ahead.
+export function recommend(zones, drivers, demand, opts = {}) {
   const stats = zoneStats(zones, drivers, demand), used = new Set(), out = []
   const byId = Object.fromEntries(stats.map(z => [z.id, z]))
   const reserve = Object.fromEntries(stats.map(z => [z.id, Math.ceil(z.needed * RESERVE)]))
   const spare0 = Object.fromEntries(stats.map(z => [z.id, Math.max(0, z.gap - reserve[z.id])])), spare = { ...spare0 }
   for (const to of stats.filter(z => z.status === 'shortage').sort((a, b) => a.gap - b.gap)) {
     let need = -to.gap
-    const pool = drivers.filter(d => d.status === 'available' && spare[d.zone] > 0 && !used.has(d.id) && willingnessOf(d.id) >= MIN_WILLINGNESS && km(d, to) <= MAX_MOVE_KM)
+    const pool = drivers.filter(d => d.status === 'available' && spare[d.zone] > 0 && !used.has(d.id) && willingnessOf(d.id) >= MIN_WILLINGNESS && km(d, to) <= MAX_MOVE_KM && (opts.maxTravelMin == null || km(d, to) / SPEED_KMPH * 60 <= opts.maxTravelMin))
       .sort((a, b) => (km(a, to) - willingnessOf(a.id) / 10) - (km(b, to) - willingnessOf(b.id) / 10))
     for (const d of pool) {
       if (!need) break
