@@ -23,7 +23,11 @@ import joblib
 import numpy as np
 import pandas as pd
 from geopy.distance import geodesic
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.ensemble import (
+    HistGradientBoostingRegressor,
+    RandomForestRegressor,
+    VotingRegressor,
+)
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 
@@ -79,6 +83,14 @@ FEATURE_COLUMNS = [
     "estimated_attendance",
     "has_attendance_estimate",
     "event_distance_km",
+    "rolling_mean_4",
+    "rolling_mean_16",
+    "lag_96_mean_3",
+    "hour_sin",
+    "hour_cos",
+    "dow_sin",
+    "dow_cos",
+    "nearby_event_count",
 ]
 
 
@@ -218,18 +230,36 @@ def build_feature_dataframe(
     df["day_of_week"] = df["timestamp"].dt.dayofweek
     df["is_weekend"] = (df["day_of_week"] >= 5).astype(int)
 
-    # Lag features (per zone, strictly past values -> zero leakage)
+    # Lag & rolling features (per zone, strictly past values -> zero leakage)
     grouped = df.groupby("zone_id")["pickup_count"]
     df["lag_1"] = grouped.shift(1)
     df["lag_4"] = grouped.shift(4)
     df["lag_96"] = grouped.shift(96)
+    df["rolling_mean_4"] = grouped.transform(lambda s: s.shift(1).rolling(4, min_periods=1).mean())
+    df["rolling_mean_16"] = grouped.transform(lambda s: s.shift(1).rolling(16, min_periods=1).mean())
+    df["lag_96_mean_3"] = (
+        grouped.shift(95).fillna(df["lag_96"])
+        + df["lag_96"]
+        + grouped.shift(97).fillna(df["lag_96"])
+    ) / 3.0
 
-    # Event features
+    # Cyclical time encoding so 23:45 and 00:00 stay adjacent
+    hour_float = df["hour"] + df["minute"] / 60.0
+    df["hour_sin"] = np.sin(2.0 * np.pi * hour_float / 24.0)
+    df["hour_cos"] = np.cos(2.0 * np.pi * hour_float / 24.0)
+    df["dow_sin"] = np.sin(2.0 * np.pi * df["day_of_week"] / 7.0)
+    df["dow_cos"] = np.cos(2.0 * np.pi * df["day_of_week"] / 7.0)
+
+    # Event features (+ overlapping event count)
     event_index = build_event_index(events)
     ev_rows = []
+    ev_counts = []
     for ts, zid in zip(df["timestamp"], df["zone_id"]):
         cands = event_index.get(ts.date(), [])
         ev_rows.append(compute_event_features_for_pair(ts, zid, cands))
+        ev_counts.append(
+            sum(1 for ev in cands if zid in ev["zone_dists"] and ev["window_start"] <= ts <= ev["window_end"])
+        )
 
     ev_df = pd.DataFrame(
         ev_rows,
@@ -243,10 +273,13 @@ def build_feature_dataframe(
             "event_distance_km",
         ],
     )
+    ev_df["nearby_event_count"] = ev_counts
     df = pd.concat([df, ev_df], axis=1)
 
     # Drop rows without full lag_96 history (first 24 hours per zone)
     df = df.dropna(subset=["lag_1", "lag_4", "lag_96"]).reset_index(drop=True)
+    df["rolling_mean_4"] = df["rolling_mean_4"].fillna(df["lag_1"])
+    df["rolling_mean_16"] = df["rolling_mean_16"].fillna(df["lag_1"])
     return df
 
 
@@ -254,6 +287,8 @@ def evaluate_predictions(y_true: np.ndarray, y_pred: np.ndarray, label: str, sub
     mae = float(mean_absolute_error(y_true, y_pred))
     rmse = float(math.sqrt(mean_squared_error(y_true, y_pred)))
     r2 = float(r2_score(y_true, y_pred))
+    total_true = float(np.sum(np.abs(y_true)))
+    wape_pct = float(100.0 * np.sum(np.abs(y_true - y_pred)) / total_true) if total_true > 0 else 0.0
     return {
         "model": label,
         "subset": subset,
@@ -261,6 +296,7 @@ def evaluate_predictions(y_true: np.ndarray, y_pred: np.ndarray, label: str, sub
         "MAE": round(mae, 4),
         "RMSE": round(rmse, 4),
         "R2": round(r2, 4),
+        "WAPE_pct": round(wape_pct, 2),
     }
 
 
@@ -302,20 +338,58 @@ def main() -> None:
         evaluate_predictions(y_test[~event_mask], baseline_pred[~event_mask], "Baseline_lag_1", "normal")
     )
 
-    # 2. Candidate ML models
+    # 2. Candidate ML models (tuned + count-appropriate Poisson loss + Voting ensemble)
     candidates = {
         "HistGradientBoostingRegressor": HistGradientBoostingRegressor(
-            max_iter=250,
-            learning_rate=0.06,
-            max_depth=8,
+            max_iter=400,
+            learning_rate=0.04,
+            max_depth=7,
+            min_samples_leaf=25,
+            l2_regularization=1.5,
+            random_state=42,
+        ),
+        "HistGradientBoostingPoisson": HistGradientBoostingRegressor(
+            loss="poisson",
+            max_iter=400,
+            learning_rate=0.04,
+            max_depth=7,
+            min_samples_leaf=25,
+            l2_regularization=1.5,
             random_state=42,
         ),
         "RandomForestRegressor": RandomForestRegressor(
-            n_estimators=120,
+            n_estimators=180,
             max_depth=16,
             min_samples_leaf=3,
             n_jobs=-1,
             random_state=42,
+        ),
+        "Ensemble_HGB_Poisson_SqErr": VotingRegressor(
+            estimators=[
+                (
+                    "hgb_poisson",
+                    HistGradientBoostingRegressor(
+                        loss="poisson",
+                        max_iter=400,
+                        learning_rate=0.04,
+                        max_depth=7,
+                        min_samples_leaf=25,
+                        l2_regularization=1.5,
+                        random_state=42,
+                    ),
+                ),
+                (
+                    "hgb_sq",
+                    HistGradientBoostingRegressor(
+                        max_iter=400,
+                        learning_rate=0.04,
+                        max_depth=7,
+                        min_samples_leaf=25,
+                        l2_regularization=1.5,
+                        random_state=42,
+                    ),
+                ),
+            ]
         ),
     }
 

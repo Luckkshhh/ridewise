@@ -167,6 +167,23 @@ def predict_demand(
         lag_4 = _lookup_lag(z_df, ts, 4, lag_1)
         lag_96 = _lookup_lag(z_df, ts, 96, zone_mean)
 
+        rolling_4_vals = [_lookup_lag(z_df, ts, k, lag_1) for k in range(1, 5)]
+        rolling_16_vals = [_lookup_lag(z_df, ts, k, lag_1) for k in range(1, 17)]
+        rolling_mean_4 = float(np.mean(rolling_4_vals))
+        rolling_mean_16 = float(np.mean(rolling_16_vals))
+        lag_96_mean_3 = (
+            _lookup_lag(z_df, ts, 95, lag_96)
+            + lag_96
+            + _lookup_lag(z_df, ts, 97, lag_96)
+        ) / 3.0
+
+        hour_float = hour + minute / 60.0
+        hour_sin = float(np.sin(2.0 * np.pi * hour_float / 24.0))
+        hour_cos = float(np.cos(2.0 * np.pi * hour_float / 24.0))
+        dow_sin = float(np.sin(2.0 * np.pi * day_of_week / 7.0))
+        dow_cos = float(np.cos(2.0 * np.pi * day_of_week / 7.0))
+        nearby_event_count = sum(1 for ev in candidate_events if zid in ev["zone_dists"])
+
         (
             event_nearby,
             event_type_code,
@@ -194,6 +211,14 @@ def predict_demand(
                 "estimated_attendance": est_att,
                 "has_attendance_estimate": has_att,
                 "event_distance_km": ev_dist_km,
+                "rolling_mean_4": rolling_mean_4,
+                "rolling_mean_16": rolling_mean_16,
+                "lag_96_mean_3": lag_96_mean_3,
+                "hour_sin": hour_sin,
+                "hour_cos": hour_cos,
+                "dow_sin": dow_sin,
+                "dow_cos": dow_cos,
+                "nearby_event_count": nearby_event_count,
             }
         )
         meta_rows.append(

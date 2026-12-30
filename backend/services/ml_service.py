@@ -71,6 +71,14 @@ FEATURE_COLUMNS = [
     "estimated_attendance",
     "has_attendance_estimate",
     "event_distance_km",
+    "rolling_mean_4",
+    "rolling_mean_16",
+    "lag_96_mean_3",
+    "hour_sin",
+    "hour_cos",
+    "dow_sin",
+    "dow_cos",
+    "nearby_event_count",
 ]
 
 
@@ -353,6 +361,20 @@ def _predict_from_context(
         lag_4 = _lookup_lag(series, ts, 4, lag_1)
         lag_96 = _lookup_lag(series, ts, 96, zmean)
 
+        rolling_mean_4 = float(np.mean([_lookup_lag(series, ts, k, lag_1) for k in range(1, 5)]))
+        rolling_mean_16 = float(np.mean([_lookup_lag(series, ts, k, lag_1) for k in range(1, 17)]))
+        lag_96_mean_3 = (
+            _lookup_lag(series, ts, 95, lag_96)
+            + lag_96
+            + _lookup_lag(series, ts, 97, lag_96)
+        ) / 3.0
+        hour_float = whole_hour + minute / 60.0
+        hour_sin = float(np.sin(2.0 * np.pi * hour_float / 24.0))
+        hour_cos = float(np.cos(2.0 * np.pi * hour_float / 24.0))
+        dow_sin = float(np.sin(2.0 * np.pi * day_of_week / 7.0))
+        dow_cos = float(np.cos(2.0 * np.pi * day_of_week / 7.0))
+        nearby_event_count = sum(1 for ev in candidate_events if zid in ev["zone_dists"])
+
         ev_feats = _compute_event_features(ts, zid, candidate_events)
         rows.append(
             {
@@ -371,6 +393,14 @@ def _predict_from_context(
                 "estimated_attendance": ev_feats[4],
                 "has_attendance_estimate": ev_feats[5],
                 "event_distance_km": ev_feats[6],
+                "rolling_mean_4": rolling_mean_4,
+                "rolling_mean_16": rolling_mean_16,
+                "lag_96_mean_3": lag_96_mean_3,
+                "hour_sin": hour_sin,
+                "hour_cos": hour_cos,
+                "dow_sin": dow_sin,
+                "dow_cos": dow_cos,
+                "nearby_event_count": nearby_event_count,
             }
         )
         zone_ids.append(zid)
