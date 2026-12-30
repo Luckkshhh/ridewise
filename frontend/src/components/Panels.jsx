@@ -44,10 +44,10 @@ export function Drivers({ drivers, zoneName }) {
 }
 
 const rs = n => `₹${n.toLocaleString('en-IN')}`
-const Will = ({ w }) => <span className={`badge ${willingLabel(w).toLowerCase()}`}>{willingLabel(w)} ({w}%)</span>
+const Will = ({ w }) => w == null ? <span className="badge high">Willing</span> : <span className={`badge ${willingLabel(w).toLowerCase()}`}>{willingLabel(w)} ({w}%)</span>
 
 export function Moves({ moves, zoneName, onApprove }) {
-  const likely = moves.filter(m => m.willingness >= 65)
+  const likely = moves.filter(m => m.willingness == null || m.willingness >= 65)
   return <section className="panel scroll"><div className="toolbar"><h2>Personalised moves ({moves.length})</h2>
     {likely.length > 0 && <button onClick={() => onApprove(likely)}>Approve likely to accept ({likely.length})</button>}
     {moves.length > 0 && <button className="primary" onClick={() => onApprove(moves)}>Approve all</button>}</div>

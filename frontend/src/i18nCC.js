@@ -11,7 +11,7 @@ const D = {
   'p:Simulation': ['Simulation', 'ಅನುಕರಣೆ'], 'p:Model Performance': ['Model Performance', 'ಮಾದರಿ ಕಾರ್ಯಕ್ಷಮತೆ'], 'p:Events': ['Events', 'ಕಾರ್ಯಕ್ರಮಗಳು'], 'p:Drivers': ['Drivers', 'ಚಾಲಕರು'],
   tCommand: ['Fleet Command Centre', 'ಫ್ಲೀಟ್ ಕಮಾಂಡ್ ಸೆಂಟರ್'], subCommand: ['Demand, drivers, traffic and recommended moves across Bengaluru.', 'ಬೆಂಗಳೂರಿನಾದ್ಯಂತ ಬೇಡಿಕೆ, ಚಾಲಕರು, ಸಂಚಾರ ಮತ್ತು ಶಿಫಾರಸು ಮಾಡಿದ ಚಲನೆಗಳು.'],
   window: ['Forecast window', 'ಮುನ್ಸೂಚನೆ ಅವಧಿ'],
-  mReq: ['Predicted requests, next 30 min', 'ಮುಂದಿನ 30 ನಿಮಿಷಗಳ ಅಂದಾಜು ವಿನಂತಿಗಳು'], mReqCap: ['All six zones', 'ಎಲ್ಲಾ ಆರು ವಲಯಗಳು'],
+  mReq: ['Predicted requests, next 30 min', 'ಮುಂದಿನ 30 ನಿಮಿಷಗಳ ಅಂದಾಜು ವಿನಂತಿಗಳು'], mReqCap: ['All {n} zones', 'ಎಲ್ಲಾ {n} ವಲಯಗಳು'],
   mDrivers: ['Drivers', 'ಚಾಲಕರು'], mDriversVal: ['{a} available · {b} busy', '{a} ಲಭ್ಯ · {b} ಕಾರ್ಯನಿರತ'], mDriversCap: ['{o} offline', '{o} ಆಫ್‌ಲೈನ್'],
   mGap: ['Demand–supply gap', 'ಬೇಡಿಕೆ–ಪೂರೈಕೆ ಅಂತರ'], mGapShort: ['{n} drivers short', '{n} ಚಾಲಕರ ಕೊರತೆ'], mGapSpare: ['{n} drivers spare', '{n} ಚಾಲಕರು ಹೆಚ್ಚುವರಿ'],
   mGapCap: ['Shortage in {s} zones, surplus in {p}', '{s} ವಲಯಗಳಲ್ಲಿ ಕೊರತೆ, {p} ವಲಯಗಳಲ್ಲಿ ಹೆಚ್ಚುವರಿ'],
@@ -44,5 +44,6 @@ const D = {
   cmpWait: ['Waiting time', 'ಕಾಯುವ ಸಮಯ'], cmpNM: ['Not measured', 'ಅಳೆಯಲಾಗಿಲ್ಲ'],
   cmpNote: ['Estimates come from the forecast and driver counts. Waiting time is not simulated or measured, so no improvement is claimed. Cost comes from the backend\'s cost field.', 'ಅಂದಾಜುಗಳು ಮುನ್ಸೂಚನೆ ಮತ್ತು ಚಾಲಕರ ಸಂಖ್ಯೆಯಿಂದ ಬಂದಿವೆ. ಕಾಯುವ ಸಮಯವನ್ನು ಅನುಕರಿಸಿಲ್ಲ ಅಥವಾ ಅಳೆದಿಲ್ಲ, ಆದ್ದರಿಂದ ಯಾವುದೇ ಸುಧಾರಣೆಯ ಹಕ್ಕು ಇಲ್ಲ. ವೆಚ್ಚ ಬ್ಯಾಕೆಂಡ್‌ನ cost ಕ್ಷೇತ್ರದಿಂದ ಬರುತ್ತದೆ.'],
 }
-export const makeTC = lang => { const i = lang === 'kn' ? 1 : 0; return (k, v = {}) => (D[k]?.[i] ?? D[k]?.[0] ?? k).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? '') }
+// `win` is the forecast window in minutes; the labels are written for 30 and show the live 15 instead.
+export const makeTC = (lang, win = 30) => { const i = lang === 'kn' ? 1 : 0; return (k, v = {}) => (D[k]?.[i] ?? D[k]?.[0] ?? k).replace(/\b30\b/g, win).replace(/\{(\w+)\}/g, (_, n) => v[n] ?? '') }
 export const CC = D

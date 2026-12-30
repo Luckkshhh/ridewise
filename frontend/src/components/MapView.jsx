@@ -21,7 +21,7 @@ export default function MapView({ stats, drivers, events, selected, onSelect, pr
         <TileLayer url="https://tile.openstreetmap.org/{z}/{x}/{y}.png" attribution="&copy; OpenStreetMap contributors" />
         {stats.map(z => <Circle key={z.id} center={[z.lat, z.lng]} radius={3600} eventHandlers={{ click: () => onSelect(z.id) }}
           pathOptions={{ color: colour(z), fillOpacity: mode === 'profit' ? 0.06 + 0.5 * Math.max(0, profit[z.id] ?? 0) / maxP : selected === z.id ? 0.4 : 0.18, weight: selected === z.id ? 4 : 2 }}>
-          <Tooltip>{z.name}: {z.demand} requests/h, {z.available} available, {z.needed} needed{profit && `. Your net here: ₹${Math.round(profit[z.id] ?? 0)}`}</Tooltip>
+          <Tooltip>{z.name}: {z.available} available, {z.needed} needed{profit && `. Your net here: ₹${Math.round(profit[z.id] ?? 0)}`}</Tooltip>
         </Circle>)}
         {show.hotspots && stats.filter(z => z.demand >= avg).map(z => <CircleMarker key={z.id} center={[z.lat, z.lng]}
           radius={6} interactive={false} pathOptions={{ stroke: false, color: COLORS.high, fillOpacity: 0.35 }} />)}

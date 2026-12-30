@@ -45,7 +45,7 @@ export function DriverHome({ c }) {
       profit={r.shiftOver ? null : profit} me={me} routes={r.top3} defaultMode="profit" />
     <div className="two">
       <section className="panel"><h2>Around you in {zoneName(me.zone)}</h2>
-        <p>{zone.demand} requests per hour now. {zone.available} drivers available, {zone.needed} needed.</p>
+        <p>{zone.available} drivers available, {zone.needed} needed.</p>
         <table><thead><tr><th>Next</th><th>Predicted requests per hour</th></tr></thead><tbody>{[15, 30, 60].map(m =>
           <tr key={m}><td>{m} min</td><td>{Math.round(demandIn(trend, me.zone, sim.hour + m / 60, zone.demand))}</td></tr>)}</tbody></table></section>
       <section className="panel"><h2>Event alerts</h2>{alerts.length ? alerts.map(e => <p key={e.id}><b>{e.name}</b> at {e.venue}:{' '}

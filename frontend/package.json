@@ -6,7 +6,7 @@
   "dev": "vite",
   "build": "vite build",
   "preview": "vite preview",
-  "test": "node --test tests/profit.test.js tests/i18n.test.js tests/allocation.test.js tests/i18nCC.test.js",
+  "test": "node --test tests/profit.test.js tests/i18n.test.js tests/allocation.test.js tests/i18nCC.test.js tests/livePlan.test.js tests/planAhead.test.js",
   "test:ui": "node tests/ui-smoke.mjs"
  },
  "dependencies": {

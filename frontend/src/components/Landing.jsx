@@ -2,7 +2,7 @@ export default function Landing() {
   return <div className="landing">
     <b className="brand"><i className="logo">R</i>RideWise</b>
     <div><h1>Event-aware driver repositioning for Bengaluru</h1>
-      <p>Forecast demand across six zones, then help each driver decide where to work next.</p></div>
+      <p>Forecast demand across the city's zones, then help each driver decide where to work next.</p></div>
     <div className="cards">
       <a className="panel card" href="#driver"><span className="badge high">For drivers</span><h2>Driver app</h2>
         <p>Simple, personal suggestions on a map, in English, Kannada, Hindi, Tamil, Telugu and Malayalam. Drivers accept or decline.</p><b>Open the driver app →</b></a>

@@ -30,6 +30,9 @@ from services.db_service import (
     save_predictions_upsert,
 )
 from models.schemas import PredictionRecord
+from services.logging_setup import get_logger
+
+logger = get_logger()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -37,6 +40,8 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BACKEND_DIR / "data"
 DEFAULT_ML_DIR = Path(os.getenv("RIDEWISE_ML_DIR", str(BACKEND_DIR.parent / "ml")))
 DEFAULT_MODEL_PATH = Path(os.getenv("ML_MODEL_PATH", str(DEFAULT_ML_DIR / "demand_model.pkl")))
+DEFAULT_NOLAG_MODEL_PATH = Path(os.getenv("ML_NOLAG_MODEL_PATH", str(DEFAULT_ML_DIR / "demand_model_nolag.pkl")))
+DEFAULT_NOLAG_METRICS_PATH = DEFAULT_ML_DIR / "model_metrics_nolag.csv"
 DEFAULT_METRICS_PATH = Path(
     os.getenv("ML_METRICS_PATH", str(DEFAULT_ML_DIR / "model_metrics.csv"))
 )
@@ -98,6 +103,51 @@ def load_model_bundle(model_path: str | None = None) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"ML model not found at {path}")
     return joblib.load(path)
+
+
+# Features that read recent demand. The no-lag model must never use any of them.
+LAG_FEATURES = frozenset({"lag_1", "lag_4", "lag_96", "rolling_mean_4", "rolling_mean_16", "lag_96_mean_3"})
+
+
+@lru_cache(maxsize=1)
+def load_nolag_bundle() -> dict[str, Any]:
+    """Load the separate model trained without lag features (used for planning ahead)."""
+    if not DEFAULT_NOLAG_MODEL_PATH.exists():
+        raise FileNotFoundError(
+            f"No-lag model not found at {DEFAULT_NOLAG_MODEL_PATH}. Run: python ml/train_nolag.py"
+        )
+    bundle = joblib.load(DEFAULT_NOLAG_MODEL_PATH)
+    used = LAG_FEATURES & set(bundle["feature_columns"])
+    if used:
+        raise RuntimeError(f"The no-lag model uses lag features: {sorted(used)}")
+    return bundle
+
+
+def nolag_model_info() -> dict[str, Any]:
+    """Name and held-out MAE of the no-lag model, from model_metrics_nolag.csv."""
+    info: dict[str, Any] = {"model": str(load_nolag_bundle()["model_name"]), "mae": None, "rmse": None}
+    if DEFAULT_NOLAG_METRICS_PATH.exists():
+        with DEFAULT_NOLAG_METRICS_PATH.open("r", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                if row["subset"] == "all" and row["model"] == info["model"]:
+                    info["mae"], info["rmse"] = float(row["MAE"]), float(row["RMSE"])
+    return info
+
+
+def _save_predictions_quietly(db: Session, records: list[PredictionRecord]) -> None:
+    """Save predictions, but never let a failed save break the forecast the caller asked for.
+
+    The failure is logged with its full traceback. `save_predictions_upsert` has already rolled
+    the session back, so the session stays usable for the reads that follow.
+    """
+    try:
+        save_predictions_upsert(db, records)
+    except Exception:
+        logger.exception("Could not save %d predictions; returning the forecast anyway", len(records))
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Rollback after a failed prediction save also failed")
 
 
 def get_model_name() -> str:
@@ -320,23 +370,34 @@ def _lookup_lag(series: pd.Series, ts: pd.Timestamp, steps: int, fallback: float
     return float(fallback)
 
 
-def _predict_from_context(
-    ctx: dict[str, Any],
-    hour: float,
-    scenario: str = "event",
-) -> tuple[dict[str, int], list[PredictionRecord]]:
-    bundle = ctx["bundle"]
-    model = bundle["model"]
-    zone_to_code = bundle["zone_to_code"]
-    feature_cols = bundle.get("feature_columns", FEATURE_COLUMNS)
-
+def _scenario_slot(ctx: dict[str, Any], hour: float) -> tuple[int, int, pd.Timestamp]:
+    """Map a decimal hour to the 15-minute slot on the replay date (last date in the data)."""
     whole_hour = int(hour) % 24
     minute = int(round((hour - int(hour)) * 60))
     minute = (minute // 15) * 15
     if minute >= 60:
         minute = 45
+    return whole_hour, minute, pd.Timestamp(f"{ctx['latest_date']} {whole_hour:02d}:{minute:02d}:00")
 
-    ts = pd.Timestamp(f"{ctx['latest_date']} {whole_hour:02d}:{minute:02d}:00")
+
+def scenario_datetime(db: Session | None, hour: float) -> datetime:
+    """IST datetime the forecast for `hour` refers to. Use it as the reference time for events."""
+    ts = _scenario_slot(_load_ml_context(db), hour)[2]
+    return ts.to_pydatetime().replace(tzinfo=IST)
+
+
+def _predict_from_context(
+    ctx: dict[str, Any],
+    hour: float,
+    scenario: str = "event",
+    bundle: dict[str, Any] | None = None,
+) -> tuple[dict[str, int], list[PredictionRecord]]:
+    bundle = bundle if bundle is not None else ctx["bundle"]
+    model = bundle["model"]
+    zone_to_code = bundle["zone_to_code"]
+    feature_cols = bundle.get("feature_columns", FEATURE_COLUMNS)
+
+    whole_hour, minute, ts = _scenario_slot(ctx, hour)
     ts_aware = ts.to_pydatetime().replace(tzinfo=IST)
     day_of_week = int(ts.dayofweek)
     is_weekend = int(day_of_week >= 5)
@@ -426,12 +487,19 @@ def predict_zones_for_hour(
     hour: float,
     scenario: str = "event",
     persist: bool = True,
+    nolag: bool = False,
 ) -> dict[str, int]:
-    """Predict 15-min demand for all 18 zones using `demand_model.pkl`."""
+    """Predict 15-min demand for all 18 zones using `demand_model.pkl`.
+
+    `nolag=True` uses the separate no-lag model (planning ahead) and never saves: its rows
+    would overwrite the normal model's saved predictions for the same zone and time.
+    """
     ctx = _load_ml_context(db)
-    demand_map, records = _predict_from_context(ctx, hour=hour, scenario=scenario)
-    if persist and db is not None:
-        save_predictions_upsert(db, records)
+    demand_map, records = _predict_from_context(
+        ctx, hour=hour, scenario=scenario, bundle=load_nolag_bundle() if nolag else None
+    )
+    if persist and not nolag and db is not None:
+        _save_predictions_quietly(db, records)
     return demand_map
 
 
@@ -441,21 +509,24 @@ def predict_for_frontend(
     scenario: str = "event",
     interval_minutes: int = 60,
     persist: bool = True,
+    nolag: bool = False,
 ) -> dict[str, Any]:
     """Return `{demand: {zone_id: int}, trend: [{hour, demand}]}` backed by ML (DB or CSV)."""
     ctx = _load_ml_context(db)
-    demand, records = _predict_from_context(ctx, hour=hour, scenario=scenario)
-    if persist and db is not None:
-        save_predictions_upsert(db, records)
+    bundle = load_nolag_bundle() if nolag else None
+    demand, records = _predict_from_context(ctx, hour=hour, scenario=scenario, bundle=bundle)
+    if persist and not nolag and db is not None:
+        _save_predictions_quietly(db, records)
 
     step_h = max(0.25, interval_minutes / 60.0)
     trend = []
     h = 0.0
     while h < 24.0 - 1e-6:
-        z_preds, _ = _predict_from_context(ctx, hour=h, scenario=scenario)
+        z_preds, _ = _predict_from_context(ctx, hour=h, scenario=scenario, bundle=bundle)
         trend.append({"hour": round(h, 2), "demand": sum(z_preds.values())})
         h += step_h
-    return {"demand": demand, "trend": trend}
+    # The forecast replays a recorded day: lags come from real recent demand on that date.
+    return {"demand": demand, "trend": trend, "mode": "replay", "replay_date": ctx["latest_date"]}
 
 
 def get_model_performance(db: Session | None) -> dict[str, Any]:

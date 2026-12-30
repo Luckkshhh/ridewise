@@ -175,17 +175,41 @@ class RecommendationItem(BaseModel):
     driver_id: str
     from_zone: str
     to_zone: str
+    from_zone_id: str | None = None
+    to_zone_id: str | None = None
     reason: str
     estimated_distance_km: float = Field(..., ge=0.0)
     priority_score: float
 
 
 class RemainingShortage(BaseModel):
-    """Shortage remaining after greedy driver allocation."""
+    """Shortage remaining after driver allocation, with the reason it stays unfilled."""
 
     zone_id: str
     zone_name: str
     missing_drivers: int = Field(..., gt=0)
+    reason: str | None = None
+
+
+class ZoneRepositionSummary(BaseModel):
+    """Per-zone supply before and after the planned moves."""
+
+    zone_id: str
+    zone_name: str
+    latitude: float
+    longitude: float
+    predicted_demand: float
+    required_drivers: int
+    available_before: int
+    drivers_in: int
+    drivers_out: int
+    available_after: int
+    gap_before: int
+    gap_after: int
+    status_before: ZoneStatus
+    status_after: ZoneStatus
+    unwilling_spare: int
+    unfilled_reason: str | None = None
 
 
 class RepositionResponse(BaseModel):
@@ -195,6 +219,7 @@ class RepositionResponse(BaseModel):
     recommendations: list[RecommendationItem]
     remaining_shortages: list[RemainingShortage]
     unfulfilled_driver_requirements: int = Field(..., ge=0)
+    zones: list[ZoneRepositionSummary] = Field(default_factory=list)
 
 
 class ZoneDashboardSummary(BaseModel):

@@ -33,9 +33,10 @@ export const navUrl = p => `https://www.google.com/maps/dir/?api=1&destination=$
 const S = {
   en: { search: 'Search a hotspot', zoneOnly: 'No hotspot forecast. Zone figure', req: 'requests in 30 min', free: 'available drivers within 2 km', inbound: 'recommended moves into this zone',
     spot: 'Suggested waiting spot', why: 'Why', whyText: '{z} zone needs {n} more drivers. This spot is the closest listed place to you in that zone; demand is not forecast for the spot itself.',
-    nav: 'Navigate', note: 'This only moves you. It does not accept a passenger ride.', cost: 'Travel cost (estimate)', traffic: 'Traffic', na: 'Not available' },
+    nav: 'Navigate', note: 'This only moves you. It does not accept a passenger ride.', cost: 'Travel cost (estimate)', traffic: 'Traffic', na: 'Not available',
+    earn: 'Expected earnings (estimate)', unmet: 'Unmet requests, next {m} min (predicted)', unmetNow: '{a} ({b} after the planned moves)' },
   kn: { search: 'ಹಾಟ್‌ಸ್ಪಾಟ್ ಹುಡುಕಿ', zoneOnly: 'ಹಾಟ್‌ಸ್ಪಾಟ್ ಮುನ್ಸೂಚನೆ ಇಲ್ಲ. ವಲಯದ ಅಂಕಿ', req: '30 ನಿಮಿಷದ ವಿನಂತಿಗಳು', free: '2 ಕಿ.ಮೀ ಒಳಗೆ ಲಭ್ಯ ಚಾಲಕರು', inbound: 'ಈ ವಲಯಕ್ಕೆ ಶಿಫಾರಸು ಮಾಡಿದ ಚಲನೆಗಳು',
     spot: 'ಸೂಚಿಸಿದ ಕಾಯುವ ಸ್ಥಳ', why: 'ಏಕೆ', whyText: '{z} ವಲಯಕ್ಕೆ ಇನ್ನೂ {n} ಚಾಲಕರು ಬೇಕು. ಇದು ಆ ವಲಯದಲ್ಲಿ ನಿಮಗೆ ಹತ್ತಿರದ ಪಟ್ಟಿಯಲ್ಲಿರುವ ಸ್ಥಳ; ಈ ಸ್ಥಳಕ್ಕೆ ಪ್ರತ್ಯೇಕ ಬೇಡಿಕೆ ಮುನ್ಸೂಚನೆ ಇಲ್ಲ.',
     nav: 'ದಾರಿ ತೋರಿಸಿ', note: 'ಇದು ನಿಮ್ಮ ಸ್ಥಳ ಬದಲಾವಣೆ ಮಾತ್ರ. ಪ್ರಯಾಣಿಕರ ಸವಾರಿ ಸ್ವೀಕಾರವಲ್ಲ.', cost: 'ಪ್ರಯಾಣ ವೆಚ್ಚ (ಅಂದಾಜು)', traffic: 'ಟ್ರಾಫಿಕ್', na: 'ಲಭ್ಯವಿಲ್ಲ' },
 }
-export const hs = (lang, k, v = {}) => Object.entries(v).reduce((s, [a, b]) => s.replace(`{${a}}`, b), (S[lang] || S.en)[k])
+export const hs = (lang, k, v = {}) => Object.entries(v).reduce((s, [a, b]) => s.replace(`{${a}}`, b), (S[lang]?.[k] ?? S.en[k]))

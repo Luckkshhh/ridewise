@@ -107,6 +107,9 @@ Open `http://127.0.0.1:8000/docs` in your browser to explore and test every endp
 | `POST` | `/reposition` | Runs the full workflow and returns recommendations, remaining shortages, and unfulfilled requirement count. Accepts an optional JSON body to plug in live external data providers or custom priority weights without altering the algorithm. Does not mutate driver statuses. |
 | `GET` | `/dashboard` | Aggregated operational KPIs (zone counts, driver status counts, upcoming events, total predicted demand, total recommendations) and zone-wise supply-demand summaries. |
 
+
+`GET /reposition` (moves only) and `GET /reposition/plan` (moves plus per-zone supply before and after, drivers in and out, and the reason for each unfilled shortage) both accept `?hour=`, `?scenario=` and `?max_distance_km=`.
+
 ### Example `POST /reposition` Response
 
 ```json

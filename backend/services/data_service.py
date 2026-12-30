@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from models.schemas import DriverRecord, EventRecord, PredictionRecord, ZoneInput
-from services.distance import RoadGraph, build_default_road_graph, haversine_km
+from services.distance import RoadGraph, build_zone_road_graph, haversine_km
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -207,9 +207,9 @@ class DataService:
                 )
         return drivers
 
-    def load_road_graph(self, zone_ids: set[str] | None = None) -> RoadGraph:
+    def load_road_graph(self, zones: list[ZoneInput]) -> RoadGraph:
         """Load the configurable road network graph (decoupled from algorithms)."""
-        return build_default_road_graph(zone_ids=zone_ids)
+        return build_zone_road_graph(zones)
 
     def load_all(
         self,
@@ -226,5 +226,5 @@ class DataService:
         predictions = self.load_predictions(valid_zone_ids=valid_zone_ids)
         drivers = self.load_drivers(valid_zone_ids=valid_zone_ids)
         events = self.load_events(valid_zone_ids=valid_zone_ids, zones=zones)
-        road_graph = self.load_road_graph(zone_ids=valid_zone_ids)
+        road_graph = self.load_road_graph(zones)
         return zones, predictions, drivers, events, road_graph
