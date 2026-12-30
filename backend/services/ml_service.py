@@ -30,6 +30,9 @@ from services.db_service import (
     save_predictions_upsert,
 )
 from models.schemas import PredictionRecord
+from services.logging_setup import get_logger
+
+logger = get_logger()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -129,6 +132,22 @@ def nolag_model_info() -> dict[str, Any]:
                 if row["subset"] == "all" and row["model"] == info["model"]:
                     info["mae"], info["rmse"] = float(row["MAE"]), float(row["RMSE"])
     return info
+
+
+def _save_predictions_quietly(db: Session, records: list[PredictionRecord]) -> None:
+    """Save predictions, but never let a failed save break the forecast the caller asked for.
+
+    The failure is logged with its full traceback. `save_predictions_upsert` has already rolled
+    the session back, so the session stays usable for the reads that follow.
+    """
+    try:
+        save_predictions_upsert(db, records)
+    except Exception:
+        logger.exception("Could not save %d predictions; returning the forecast anyway", len(records))
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Rollback after a failed prediction save also failed")
 
 
 def get_model_name() -> str:
@@ -480,7 +499,7 @@ def predict_zones_for_hour(
         ctx, hour=hour, scenario=scenario, bundle=load_nolag_bundle() if nolag else None
     )
     if persist and not nolag and db is not None:
-        save_predictions_upsert(db, records)
+        _save_predictions_quietly(db, records)
     return demand_map
 
 
@@ -497,7 +516,7 @@ def predict_for_frontend(
     bundle = load_nolag_bundle() if nolag else None
     demand, records = _predict_from_context(ctx, hour=hour, scenario=scenario, bundle=bundle)
     if persist and not nolag and db is not None:
-        save_predictions_upsert(db, records)
+        _save_predictions_quietly(db, records)
 
     step_h = max(0.25, interval_minutes / 60.0)
     trend = []

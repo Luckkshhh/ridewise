@@ -8,4 +8,5 @@ test('every control-centre string has English and Kannada with the same placehol
 test('fills placeholders and falls back to English', () => {
   assert.equal(makeTC('en')('mDriversVal', { a: 5, b: 2 }), '5 available · 2 busy'); assert.ok(makeTC('kn')('mDriversVal', { a: 5, b: 2 }).includes('5'))
   assert.equal(makeTC('hi')('refresh'), 'Refresh')
+  assert.equal(makeTC('en')('mReqCap', { n: 18 }), 'All 18 zones'); assert.ok(makeTC('kn')('mReqCap', { n: 18 }).includes('18'))
 })

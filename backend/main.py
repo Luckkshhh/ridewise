@@ -60,10 +60,12 @@ from services.db_service import (
 )
 from services.distance import RoadGraph
 from services import ml_service
+from services.logging_setup import get_logger
 from services.demo_fleet import DEMO_PREFIX, make_demo_fleet
 from services.ws_manager import ws_manager
 
 IST = timezone(timedelta(hours=5, minutes=30))
+logger = get_logger()
 
 app = FastAPI(
     title="RideWise API",
@@ -122,6 +124,7 @@ def _load_validated_data(db: Session | None = None):
             road_graph = data_service.load_road_graph(zones)
             return zones, predictions, drivers, events, road_graph
         except DatabaseQueryError as exc:
+            logger.exception("Database read failed while loading API inputs")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=str(exc),
@@ -237,6 +240,7 @@ def get_predictions(
                 nolag=nolag,
             )
         except Exception as exc:
+            logger.exception("ML prediction failed in /predict (hour=%s, scenario=%s)", hour, scenario)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"ML prediction failed: {exc}",
@@ -344,6 +348,7 @@ def _build_plan(
         )
         slot_time = ml_service.scenario_datetime(db, hour)
     except Exception as exc:
+        logger.exception("ML demand prediction failed in /reposition (hour=%s, scenario=%s)", hour, scenario)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"ML demand prediction failed: {exc}",

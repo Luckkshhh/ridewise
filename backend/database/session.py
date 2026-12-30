@@ -43,6 +43,13 @@ def build_engine(settings: DatabaseSettings | None = None) -> Engine:
                 "pool_timeout": active.pool_timeout,
             }
         )
+    if active.sqlalchemy_url.startswith("postgresql+psycopg:"):
+        # Supabase's pooler (port 6543) is PgBouncer in transaction mode: consecutive statements of one
+        # client can run on different server connections. psycopg 3 prepares a statement server-side
+        # after 5 uses and then reuses its name (_pg3_0, ...), which collides with
+        # "prepared statement already exists" on a connection that did not create it. Turning
+        # prepared statements off fixes that and costs one extra parse per query.
+        kwargs["connect_args"] = {"prepare_threshold": None}
     return create_engine(active.sqlalchemy_url, **kwargs)
 
 

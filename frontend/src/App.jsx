@@ -22,7 +22,7 @@ const SUB = {
   Allocation: 'Driver-to-zone moves from the greedy allocation, with the reasons and a before-and-after view.',
   'My drive': 'Stay or move: the option that earns you the most after costs.', Earnings: 'Your income, costs and progress towards today’s target.',
   'What-if': 'See how far you would need to travel for a move to pay off.', Profile: 'Your vehicle, costs and preferences shape every recommendation.',
-  Dashboard: 'Predicted demand, driver supply and suggested moves across Bengaluru.', 'Live map': 'Six zones, event venues, drivers and hotspots.',
+  Dashboard: 'Predicted demand, driver supply and suggested moves across Bengaluru.', 'Live map': 'Zones, event venues, drivers and hotspots.',
   Demand: 'Forecast demand by zone and over the day.', Events: 'Upcoming events that will change demand.',
   Drivers: 'Who is online and where they are.', Repositioning: 'City-wide moves that balance supply and demand.' }
 export default function App() {

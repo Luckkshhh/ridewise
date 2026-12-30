@@ -19,7 +19,7 @@ export default function CommandCentre({ cc }) {
   const list = (ms, k) => Object.entries(ms.reduce((a, m) => ({ ...a, [m[k]]: (a[m[k]] ?? 0) + 1 }), {})).map(([id, n]) => tc(k === 'from' ? 'zdFrom' : 'zdTo', { n, z: zs(id) })).join(', ') || tc('zdNone')
   const alerts = [...events.filter(e => scenario === 'event' && sim.hour <= e.end + 1 && e.start - sim.hour <= 4).map(e => tc('evAlert', { e: e.name, v: e.venue, z: zs(e.zone), w: e.start > sim.hour ? tc('evStarts', { t: fmt(e.start) }) : tc('evEnds', { t: fmt(e.end) }) })),
     ...B.filter(z => z.status === 'shortage').map(z => tc('shortAlert', { z: short(zoneLabel(lang, z)), n: -z.gap }))]
-  const strip = [[tc('mReq'), req, tc('mReqCap')], [tc('mDrivers'), tc('mDriversVal', { a: count('available'), b: count('on trip') }), tc('mDriversCap', { o: count('offline') })],
+  const strip = [[tc('mReq'), req, tc('mReqCap', { n: B.length })], [tc('mDrivers'), tc('mDriversVal', { a: count('available'), b: count('on trip') }), tc('mDriversCap', { o: count('offline') })],
     [tc('mGap'), net < 0 ? tc('mGapShort', { n: -net }) : tc('mGapSpare', { n: net }), tc('mGapCap', { s: nShort, p: nSpare })],
     [tc('mTraffic'), tavg == null ? tc('mTrafficNA') : tl(tavg), tavg == null ? tc('mTrafficCap') : tc('mTrafficAvg', { v: tavg.toFixed(2) })],
     [tc('mMoves'), moves.length, tc('mMovesCap', { a: c('accepted'), c: c('completed'), d: c('declined') })],

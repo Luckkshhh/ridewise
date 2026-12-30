@@ -11,7 +11,7 @@ const D = {
   'p:Simulation': ['Simulation', 'ಅನುಕರಣೆ'], 'p:Model Performance': ['Model Performance', 'ಮಾದರಿ ಕಾರ್ಯಕ್ಷಮತೆ'], 'p:Events': ['Events', 'ಕಾರ್ಯಕ್ರಮಗಳು'], 'p:Drivers': ['Drivers', 'ಚಾಲಕರು'],
   tCommand: ['Fleet Command Centre', 'ಫ್ಲೀಟ್ ಕಮಾಂಡ್ ಸೆಂಟರ್'], subCommand: ['Demand, drivers, traffic and recommended moves across Bengaluru.', 'ಬೆಂಗಳೂರಿನಾದ್ಯಂತ ಬೇಡಿಕೆ, ಚಾಲಕರು, ಸಂಚಾರ ಮತ್ತು ಶಿಫಾರಸು ಮಾಡಿದ ಚಲನೆಗಳು.'],
   window: ['Forecast window', 'ಮುನ್ಸೂಚನೆ ಅವಧಿ'],
-  mReq: ['Predicted requests, next 30 min', 'ಮುಂದಿನ 30 ನಿಮಿಷಗಳ ಅಂದಾಜು ವಿನಂತಿಗಳು'], mReqCap: ['All six zones', 'ಎಲ್ಲಾ ಆರು ವಲಯಗಳು'],
+  mReq: ['Predicted requests, next 30 min', 'ಮುಂದಿನ 30 ನಿಮಿಷಗಳ ಅಂದಾಜು ವಿನಂತಿಗಳು'], mReqCap: ['All {n} zones', 'ಎಲ್ಲಾ {n} ವಲಯಗಳು'],
   mDrivers: ['Drivers', 'ಚಾಲಕರು'], mDriversVal: ['{a} available · {b} busy', '{a} ಲಭ್ಯ · {b} ಕಾರ್ಯನಿರತ'], mDriversCap: ['{o} offline', '{o} ಆಫ್‌ಲೈನ್'],
   mGap: ['Demand–supply gap', 'ಬೇಡಿಕೆ–ಪೂರೈಕೆ ಅಂತರ'], mGapShort: ['{n} drivers short', '{n} ಚಾಲಕರ ಕೊರತೆ'], mGapSpare: ['{n} drivers spare', '{n} ಚಾಲಕರು ಹೆಚ್ಚುವರಿ'],
   mGapCap: ['Shortage in {s} zones, surplus in {p}', '{s} ವಲಯಗಳಲ್ಲಿ ಕೊರತೆ, {p} ವಲಯಗಳಲ್ಲಿ ಹೆಚ್ಚುವರಿ'],
